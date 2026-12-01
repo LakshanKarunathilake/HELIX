@@ -2,6 +2,23 @@ import type { AdminUser, Adjudication, AgreementData, BulkResult, AppInfo, Candi
 
 const BASE = '/api'
 
+// The API's request limits (api/main.py).
+const MAX_CONTEXT_CHARS = 20_000
+const MAX_GRAPH_IDS = 200
+const MAX_DOCUMENT_CUIS = 2000
+
+// Counted in code points, as the server does, so no character is cut in half.
+const clip = (text: string, max: number) =>
+  text.length <= max ? text : Array.from(text).slice(0, max).join('')
+
+const graphIds = (ids: string[], max: number) => [...new Set(ids)].slice(0, max)
+
+/** A 422's `detail` is a list of field errors; every other error has a string. */
+const errorText = (detail: unknown): string | undefined =>
+  Array.isArray(detail)
+    ? detail.map(d => `${(d.loc ?? []).slice(1).join('.')}: ${d.msg}`).join('; ')
+    : (detail as string | undefined)
+
 /** A failed API call; `status` lets callers tell a 401/403 from other failures. */
 export class ApiError extends Error {
   readonly status: number
@@ -24,7 +41,7 @@ async function req<T>(path: string, options?: RequestInit): Promise<T> {
   if (!res.ok) {
     if (res.status === 401 && path !== '/auth/session') unauthorizedHandler?.()
     const body = await res.json().catch(() => ({}))
-    throw new ApiError(res.status, body.detail ?? body.error ?? `HTTP ${res.status}`)
+    throw new ApiError(res.status, errorText(body.detail) ?? body.error ?? `HTTP ${res.status}`)
   }
   return res.json()
 }
@@ -266,7 +283,11 @@ export const getCandidates = (
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ label, kb_name, enable_dense, enable_lexical, context }),
+      body: JSON.stringify({
+        label, kb_name, enable_dense, enable_lexical,
+        // long documents are trimmed (the re-ranker reads only the start anyway)
+        context: context == null ? context : clip(context, MAX_CONTEXT_CHARS),
+      }),
     },
   ).then(r => ({ dense: r.dense_candidates, lexical: r.lexical_candidates, llm: r.llm,
                  error: r.error ?? null }))
@@ -294,14 +315,14 @@ export const getCandidateGraph = (name: string, ids: string[]) =>
   req<GraphData>(`/sessions/${name}/graph/candidates`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ids }),
+    body: JSON.stringify({ ids: graphIds(ids, MAX_GRAPH_IDS) }),
   })
 
 export const getDocumentGraph = (name: string, cuis: string[]) =>
   req<GraphData>(`/sessions/${name}/graph/document`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ cuis }),
+    body: JSON.stringify({ cuis: graphIds(cuis, MAX_DOCUMENT_CUIS) }),
   })
 
 export const getDocumentMentions = (name: string, idx: number) =>

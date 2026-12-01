@@ -1,10 +1,19 @@
 from __future__ import annotations
 
 import csv
+import os
 import re
+import shutil
+import uuid
 from pathlib import Path
 
 import pandas as pd
+
+# The longest value HELIX saves into one cell on a user's or a service's behalf.
+MAX_CELL_CHARS = 4096
+# Input files may carry long texts, and older layers longer saved values: reading
+# them back for an export must not fail at the csv module's 131,072 default.
+csv.field_size_limit(100_000_000)
 
 ANNOTATOR_COL = "annotator"
 LLM_COL = "llm_used"   # records which LLM (provider/model) produced an accepted annotation
@@ -43,19 +52,25 @@ REVIEW_COLS = [ROUTE_COL, "_llm_id", "_llm_level", "_llm_confidence", "_llm_labe
                "_rationale", "_llm_error", "_top1_id"]
 
 
-_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+_CONTROL_START = ("\t", "\r", "\n")
+# ASCII and full-width forms; Japanese-locale spreadsheets accept the latter.
+_FORMULA_START = ("=", "+", "-", "@", "＝", "＋", "－", "＠")
 # A signed plain number ("-1", the BC5CDR NIL id) is data, not a formula.
 _PLAIN_NUMBER = re.compile(r"[+-]?\d+(\.\d+)?")
 
 
 def spreadsheet_safe_cell(value):
     """A CSV cell a spreadsheet will not run as a formula: strings that start
-    like one get a leading ' (they can come from users). Numbers, including
-    signed numeric strings such as "-1", are kept."""
+    like one, also after leading spaces or line breaks, get a leading ' (they can
+    come from users). Numbers, including signed numeric strings such as "-1", are
+    kept."""
     if value is None:
         return ""
-    if (isinstance(value, str) and value.startswith(_FORMULA_START)
-            and not _PLAIN_NUMBER.fullmatch(value)):
+    if not isinstance(value, str):
+        return value
+    text = value.lstrip()
+    if value.startswith(_CONTROL_START) or (
+            text.startswith(_FORMULA_START) and not _PLAIN_NUMBER.fullmatch(text)):
         return "'" + value
     return value
 
@@ -100,17 +115,16 @@ def output_columns(
     return cols
 
 
-def init_output(
+def load_output(
     out_path: Path,
     input_df: pd.DataFrame,
     kb_names: list[str],
-    annotator: str,
     provenance: bool = False,
     feedback: bool = False,
     llm: bool = False,
 ) -> pd.DataFrame:
-    """Create the output dataframe (or load existing). Output is reconciled
-    against the current input columns + KB names."""
+    """The output dataframe as it would be saved, reconciled against the current
+    input columns + KB names. Reads only: nothing is created or rewritten."""
     cols = output_columns(list(input_df.columns), kb_names,
                           provenance=provenance, feedback=feedback, llm=llm)
 
@@ -129,9 +143,6 @@ def init_output(
                     extra[c] = ""
             extra = extra[ordered]
             existing = pd.concat([existing, extra], ignore_index=True)
-        # Refresh annotator on blank rows only
-        existing.loc[existing[ANNOTATOR_COL] == "", ANNOTATOR_COL] = ""
-        save_output(out_path, existing)
         return existing
 
     df = input_df.copy()
@@ -142,14 +153,53 @@ def init_output(
     for c in cols:
         if c not in df.columns:
             df[c] = ""
-    df = df[cols]
+    return df[cols]
+
+
+def init_output(
+    out_path: Path,
+    input_df: pd.DataFrame,
+    kb_names: list[str],
+    annotator: str,
+    provenance: bool = False,
+    feedback: bool = False,
+    llm: bool = False,
+) -> pd.DataFrame:
+    """``load_output``, then save it (creating the file if needed). This writes:
+    a caller serving requests must hold the write lock. Use ``load_output`` to read."""
+    df = load_output(out_path, input_df, kb_names,
+                     provenance=provenance, feedback=feedback, llm=llm)
     save_output(out_path, df)
     return df
 
 
 def save_output(out_path: Path, df: pd.DataFrame) -> None:
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(out_path, index=False)
+    """Write ``df`` atomically: a temporary file beside the target, then
+    ``os.replace``, so a reader or a crash never meets a half-written CSV. A new
+    file gets the usual umask permissions; an existing one keeps its own."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # a leading dot and no .csv suffix, so no snapshot listing picks it up
+    tmp = out_path.parent / f".{out_path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
+        df.to_csv(tmp, index=False)
+        if out_path.exists():
+            os.chmod(tmp, out_path.stat().st_mode & 0o7777)
+        os.replace(tmp, out_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def copy_csv(src: Path, dst: Path) -> None:
+    """Copy a CSV atomically. A caller serving requests must hold the write lock."""
+    dst = Path(dst)
+    tmp = dst.parent / f".{dst.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        shutil.copy(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def write_row(

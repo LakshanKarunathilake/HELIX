@@ -32,7 +32,7 @@ def _auth_mode_only() -> None:
 
 
 class SignInRequest(BaseModel):
-    id_token: str
+    id_token: str = Field(max_length=idtoken.MAX_TOKEN_CHARS)
 
 
 class InviteRequest(BaseModel):
@@ -47,7 +47,7 @@ def _invite_json(inv: invites.Invite) -> dict:
 
 
 @router.post("/api/auth/session", dependencies=[Depends(_auth_mode_only)])
-def sign_in(body: SignInRequest, response: Response):
+def sign_in(body: SignInRequest, request: Request, response: Response):
     try:
         user = invites.provision(idtoken.verify_id_token(body.id_token))
     except idtoken.IdTokenError as e:
@@ -57,6 +57,9 @@ def sign_in(body: SignInRequest, response: Response):
     except invites.NotAuthorised as e:
         logger.warning("sign-in refused: %s", e.reason)
         raise HTTPException(403, _REFUSED) from None
+    previous = request.cookies.get(COOKIE_NAME)
+    if previous:          # this browser's earlier session, whoever it belonged to
+        userdb.delete_auth_session(previous)
     set_login_cookie(response, userdb.create_auth_session(user.id))
     return {"id": user.id, "email": user.email, "name": user.name, "role": user.role}
 

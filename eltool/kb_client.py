@@ -9,6 +9,7 @@ import requests
 
 from .config import KBConfig
 from .hosting import check_outbound_url
+from .store import MAX_CELL_CHARS
 
 
 @dataclass
@@ -74,8 +75,9 @@ def fetch_entity(cfg: KBConfig, entity_id: str, timeout: float = 10.0) -> dict |
 
     Returns None on 404; raises requests.HTTPError on other errors.
     """
-    url = entity_url(cfg.endpoint_url, entity_id)
-    check_outbound_url(url)
+    # The base is checked as configured: the id is escaped and cannot move the host.
+    url = entity_url(check_outbound_url(cfg.endpoint_url), entity_id)
+    url = check_outbound_url(url)
     resp = requests.get(
         url,
         headers=json.loads(cfg.headers or "{}"),
@@ -104,10 +106,10 @@ class KBClient:
         except json.JSONDecodeError as e:
             raise ValueError(f"request_template did not render to valid JSON: {e}") from e
 
-        check_outbound_url(self.cfg.endpoint_url)
+        url = check_outbound_url(self.cfg.endpoint_url)
         if self.cfg.method == "POST":
             resp = requests.post(
-                self.cfg.endpoint_url,
+                url,
                 json=payload,
                 headers=self._headers(),
                 timeout=self.timeout,
@@ -115,7 +117,7 @@ class KBClient:
             )
         else:
             resp = requests.get(
-                self.cfg.endpoint_url,
+                url,
                 params=payload,
                 headers=self._headers(),
                 timeout=self.timeout,
@@ -136,8 +138,8 @@ class KBClient:
             cid    = _dotted_get(item, self.cfg.id_field)
             clabel = _dotted_get(item, self.cfg.label_field)
             cscore = _dotted_get(item, self.cfg.score_field)
-            if cid is None:
-                continue
+            if cid is None or len(str(cid)) > MAX_CELL_CHARS:
+                continue        # an id too long to be saved is not offered
             try:
                 score = float(cscore) if cscore is not None else None
             except (TypeError, ValueError):

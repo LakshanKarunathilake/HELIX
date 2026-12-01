@@ -29,6 +29,11 @@ story where lexical rescues dense) and by **entity type**.
    ```
    `hybrid_llm` needs `ANTHROPIC_API_KEY` in the environment.
 
+Scripts that use an OpenAI-compatible model need a base URL (`--base-url` for
+`preannotate.py` and `run_ai_annotator.py`, the session's setting for `prewarm_llm.py`),
+and either an API key (`--api-key-file` or the session's) or `HELIX_LLM_ENV_KEY_BASE_URL`
+set to exactly that URL.
+
 ## Gold file format
 Any CSV/TSV with a mention column and a gold-CUI column. Multiple correct CUIs go
 in one cell, pipe-joined:

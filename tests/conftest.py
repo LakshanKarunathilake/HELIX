@@ -1,4 +1,24 @@
+import os
+
 import pytest
+from starlette.testclient import TestClient
+
+
+@pytest.fixture(autouse=True)
+def browser_origin(monkeypatch):
+    """Test requests carry an Origin header, as a browser's do, so they pass the
+    same-origin check. Send ``x-test-no-origin`` to leave it out."""
+    monkeypatch.setenv("HELIX_PUBLIC_URL", "http://testserver")
+    real = TestClient.request
+
+    def request(self, method, url, *args, headers=None, **kwargs):
+        headers = dict(headers or {})
+        names = {k.lower() for k in headers}
+        if "x-test-no-origin" not in names and "origin" not in names and "referer" not in names:
+            headers["origin"] = os.environ.get("HELIX_PUBLIC_URL") or "http://localhost:5173"
+        return real(self, method, url, *args, headers=headers, **kwargs)
+
+    monkeypatch.setattr(TestClient, "request", request)
 
 
 @pytest.fixture

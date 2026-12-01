@@ -464,7 +464,7 @@ export function Configure() {
               <div>
                 <label className="label">
                   Base URL
-                  <span className="ml-1 text-gray-400 font-normal">blank = OpenAI; set for Gemini / local</span>
+                  <span className="ml-1 text-gray-400 font-normal">required; for OpenAI use https://api.openai.com/v1</span>
                 </label>
                 <input
                   className="input font-mono text-sm"
@@ -473,9 +473,9 @@ export function Configure() {
                   placeholder="https://generativelanguage.googleapis.com/v1beta/openai/  (Gemini)"
                 />
                 <p className="text-xs text-gray-400 mt-1">
-                  Uses the OpenAI SDK. Key resolves from the per-session key below, else the
-                  server <code className="bg-gray-100 rounded px-1">OPENAI_API_KEY</code> /
-                  <code className="bg-gray-100 rounded px-1">GEMINI_API_KEY</code>.
+                  Uses the OpenAI SDK with the per-session key below. The server&rsquo;s own key is
+                  used only when this Base URL is exactly the one its operator set in{' '}
+                  <code className="bg-gray-100 rounded px-1">HELIX_LLM_ENV_KEY_BASE_URL</code>.
                 </p>
               </div>
             )}

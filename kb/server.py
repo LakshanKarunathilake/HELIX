@@ -22,6 +22,7 @@ Environment variable overrides:
     KB_PORT         port
     KB_AUTH_TOKEN   if set, every route except /health needs 'Authorization: Bearer <token>'
     KB_THREADS      waitress worker threads (default 8)
+    KB_CACHE_MAX    cached query results per search strand (default 5000, 0 disables)
 
 ─────────────────────────────────────────────────────────────────────────────
 HTTP API
@@ -89,7 +90,9 @@ lexical:  LexicalSearcher | None = None
 # bounded LRU. The index is immutable for a server run, so cached entries never
 # go stale (restart, or POST /cache/clear, to invalidate). One cache per strand,
 # keyed by (label, top_k). Size-bounded by KB_CACHE_MAX entries (0 disables).
-_CACHE_MAX = int(os.environ.get("KB_CACHE_MAX", "100000"))
+_CACHE_MAX = int(os.environ.get("KB_CACHE_MAX", "5000"))
+MAX_LABEL_CHARS = 256
+MAX_BODY_BYTES = 64 * 1024     # far above any query body
 _dense_cache: "OrderedDict[tuple, list]" = OrderedDict()
 _lex_cache: "OrderedDict[tuple, list]" = OrderedDict()
 _cache_lock = threading.Lock()
@@ -189,16 +192,33 @@ def _lex_fn(label, k):
     return lexical.search(label, k=k)
 
 
+def _read_query():
+    """``(label, top_k, None)`` from the request body, else ``(None, None, error)``."""
+    def bad(message):
+        return None, None, (jsonify({"error": message}), 400)
+
+    body = request.get_json(force=True, silent=True) or {}
+    if not isinstance(body, dict):
+        return bad("the body must be a JSON object")
+    label = str(body.get("label", "")).strip()
+    try:
+        top_k = int(body.get("top_k", 10))
+    except (TypeError, ValueError, OverflowError):
+        return bad("top_k must be a whole number")
+    if not label:
+        return bad("label is required")
+    if len(label) > MAX_LABEL_CHARS:
+        return bad(f"label must be at most {MAX_LABEL_CHARS} characters")
+    if not (1 <= top_k <= 100):
+        return bad("top_k must be 1–100")
+    return label, top_k, None
+
+
 @app.post("/query")
 def query():
-    body  = request.get_json(force=True, silent=True) or {}
-    label = str(body.get("label", "")).strip()
-    top_k = int(body.get("top_k", 10))
-
-    if not label:
-        return jsonify({"error": "label is required"}), 400
-    if not (1 <= top_k <= 100):
-        return jsonify({"error": "top_k must be 1–100"}), 400
+    label, top_k, error = _read_query()
+    if error:
+        return error
 
     try:
         return jsonify({"results": _cached_search(_dense_cache, "dense", _dense_fn, label, top_k)})
@@ -210,14 +230,9 @@ def query():
 @app.post("/query/dense")
 def query_dense():
     """Always uses FAISS dense search regardless of query length."""
-    body  = request.get_json(force=True, silent=True) or {}
-    label = str(body.get("label", "")).strip()
-    top_k = int(body.get("top_k", 10))
-
-    if not label:
-        return jsonify({"error": "label is required"}), 400
-    if not (1 <= top_k <= 100):
-        return jsonify({"error": "top_k must be 1–100"}), 400
+    label, top_k, error = _read_query()
+    if error:
+        return error
 
     try:
         return jsonify({"results": _cached_search(_dense_cache, "dense", _dense_fn, label, top_k)})
@@ -229,14 +244,9 @@ def query_dense():
 @app.post("/query/lexical")
 def query_lexical():
     """Always uses lexical search regardless of query length. Useful for testing."""
-    body  = request.get_json(force=True, silent=True) or {}
-    label = str(body.get("label", "")).strip()
-    top_k = int(body.get("top_k", 10))
-
-    if not label:
-        return jsonify({"error": "label is required"}), 400
-    if not (1 <= top_k <= 100):
-        return jsonify({"error": "top_k must be 1–100"}), 400
+    label, top_k, error = _read_query()
+    if error:
+        return error
     if lexical is None:
         return jsonify({"error": "lexical index not initialised"}), 503
 
@@ -349,7 +359,8 @@ def main() -> None:
 
     import waitress  # imported here so tools that only import this module don't need it
     waitress.serve(app, host=cfg["host"], port=cfg["port"],
-                   threads=int(os.environ.get("KB_THREADS", "8")))
+                   threads=int(os.environ.get("KB_THREADS", "8")),
+                   max_request_body_size=MAX_BODY_BYTES)
 
 
 if __name__ == "__main__":

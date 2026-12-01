@@ -1,3 +1,5 @@
+import time
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -276,10 +278,10 @@ def test_verify_id_token_maps_claims_and_wraps_failures(monkeypatch):
         seen["audience"] = audience
         seen.update(kw)
         return {"sub": "u1", "email": "A@x.org", "email_verified": True, "name": "A",
-                "iss": "https://securetoken.google.com/proj-1",
+                "iss": "https://securetoken.google.com/proj-1", "auth_time": time.time(),
                 "firebase": {"sign_in_provider": "google.com"}}
     monkeypatch.setattr(gid, "verify_firebase_token", fake)
-    assert idtoken.verify_id_token("t") == {
+    assert idtoken.verify_id_token("h.p.s") == {
         "uid": "u1", "email": "A@x.org", "email_verified": True, "name": "A",
         "provider": "google.com"}
     assert seen["audience"] == "proj-1"
@@ -289,15 +291,15 @@ def test_verify_id_token_maps_claims_and_wraps_failures(monkeypatch):
         raise ValueError("Token has wrong audience")
     monkeypatch.setattr(gid, "verify_firebase_token", boom)
     with pytest.raises(idtoken.IdTokenError) as e:
-        idtoken.verify_id_token("secret-token-value")
-    assert "secret-token-value" not in str(e.value)
+        idtoken.verify_id_token("secret.token.value")
+    assert "secret.token.value" not in str(e.value)
 
 
 def _stub_verifier(monkeypatch, **overrides):
     import google.oauth2.id_token as gid
     monkeypatch.setenv("HELIX_FIREBASE_PROJECT_ID", "proj-1")
     payload = {"sub": "u1", "email": "A@x.org", "email_verified": True, "name": "A",
-               "iss": "https://securetoken.google.com/proj-1",
+               "iss": "https://securetoken.google.com/proj-1", "auth_time": time.time(),
                "firebase": {"sign_in_provider": "google.com"}}
     payload.update(overrides)
     monkeypatch.setattr(gid, "verify_firebase_token", lambda t, r, audience=None, **kw: payload)
@@ -305,21 +307,21 @@ def _stub_verifier(monkeypatch, **overrides):
 
 def test_email_verified_must_be_the_boolean_true(monkeypatch):
     _stub_verifier(monkeypatch, email_verified="false")
-    assert idtoken.verify_id_token("t")["email_verified"] is False
+    assert idtoken.verify_id_token("h.p.s")["email_verified"] is False
     _stub_verifier(monkeypatch, email_verified="true")
-    assert idtoken.verify_id_token("t")["email_verified"] is False
+    assert idtoken.verify_id_token("h.p.s")["email_verified"] is False
     _stub_verifier(monkeypatch, email_verified=True)
-    assert idtoken.verify_id_token("t")["email_verified"] is True
+    assert idtoken.verify_id_token("h.p.s")["email_verified"] is True
 
 
 def test_wrong_issuer_is_rejected_without_leaking_the_token(monkeypatch):
     _stub_verifier(monkeypatch, iss="https://securetoken.google.com/other-proj")
     with pytest.raises(idtoken.IdTokenError) as e:
-        idtoken.verify_id_token("secret-token-value")
-    assert "secret-token-value" not in str(e.value)
+        idtoken.verify_id_token("secret.token.value")
+    assert "secret.token.value" not in str(e.value)
     _stub_verifier(monkeypatch, iss=None)
-    with pytest.raises(idtoken.IdTokenError):
-        idtoken.verify_id_token("t")
+    with pytest.raises(idtoken.IdTokenError, match="issuer"):
+        idtoken.verify_id_token("h.p.s")
 
 
 # ---- provisioning is atomic and a refusal never changes the account ----
@@ -397,12 +399,12 @@ def test_token_refusal_logs_a_category_without_the_token(auth_env, client, monke
         raise ValueError(f"Token used too early: {token}")
     monkeypatch.setattr(gid, "verify_firebase_token", boom)
     with caplog.at_level("WARNING", logger="api.auth_routes"):
-        r = client.post("/api/auth/session", json={"id_token": "secret-token-value"})
+        r = client.post("/api/auth/session", json={"id_token": "secret.token.value"})
     assert (r.status_code, r.json()) == (403, REFUSAL)
     (rec,) = [x for x in caplog.records if x.name == "api.auth_routes"]
     assert rec.levelname == "WARNING"
     assert rec.getMessage() == "sign-in refused: token (token rejected (ValueError))"
-    assert "secret-token-value" not in caplog.text
+    assert "secret.token.value" not in caplog.text
 
 
 @pytest.mark.parametrize("case, reason", [
@@ -445,5 +447,5 @@ def test_cert_fetch_uses_a_short_timeout_and_clock_skew(monkeypatch):
         request("https://www.googleapis.com/robot/v1/metadata/x509/x")   # like fetch_certs
     monkeypatch.setattr(gid, "verify_firebase_token", verify)
     with pytest.raises(idtoken.IdTokenError):
-        idtoken.verify_id_token("t")
+        idtoken.verify_id_token("h.p.s")
     assert seen == {"skew": 10, "timeout": 5}

@@ -345,6 +345,7 @@ export function DecisionCard({ session, row, kbNames, saving, settleKey, onSave 
             <label className="label" htmlFor={`${uid}-note`}>Note{override ? '' : ' (optional)'}</label>
             <textarea
               id={`${uid}-note`}
+              maxLength={4096}
               className="input"
               rows={2}
               value={note}

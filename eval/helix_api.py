@@ -37,7 +37,7 @@ class HelixAPI:
         body = {"label": label, "kb_name": kb,
                 "enable_dense": k.get("enable_dense", True),
                 "enable_lexical": k.get("enable_lexical", False),
-                "context": context}
+                "context": context and context[:20_000]}   # the API's limit
         return self._post(self._url(session, "/candidates"), body)
 
     def graph(self, session: str, ids: list[str]) -> dict:

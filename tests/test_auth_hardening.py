@@ -120,9 +120,9 @@ def test_layer_exports_are_spreadsheet_guarded(world, as_user):
     assert ca.post("/api/sessions/s1/rows/0",
                    json={"annotations": {"UMLS": EVIL, "MESH": "D1"}}).status_code == 200
     assert ca.post("/api/sessions/s1/snapshot?stage=retrieval").status_code == 200
-    for client, url in ((as_user(admin), f"/api/sessions/s1/export?user={alice.id}"),
-                        (as_user(admin), f"/api/sessions/s1/export?user={alice.id}"
-                                         "&stage=retrieval"),
+    boss = as_user(admin)       # one client: a second sign-in ends the first
+    for client, url in ((boss, f"/api/sessions/s1/export?user={alice.id}"),
+                        (boss, f"/api/sessions/s1/export?user={alice.id}&stage=retrieval"),
                         (ca, "/api/sessions/s1/export")):
         r = client.get(url)
         assert r.status_code == 200, (url, r.text)
@@ -185,14 +185,15 @@ def test_decision_log_access_by_role(world, as_user, make_user):
 
 # ── I8: the legacy annotated.csv, admin only ─────────────────────────────────
 
-def test_legacy_export_is_admin_only_and_raw(world, as_user):
+def test_legacy_export_is_admin_only_and_guarded(world, as_user):
     legacy = world["root"] / "s1" / "annotated.csv"
     c = as_user(world["admin"])
     assert c.get("/api/sessions/s1/export?legacy=1").status_code == 404
     legacy.write_text(f"entity_text,UMLS\ncold,\"{EVIL.replace(chr(34), chr(34) * 2)}\"\n")
     r = c.get("/api/sessions/s1/export?legacy=1")
     assert r.status_code == 200, r.text
-    assert r.content == legacy.read_bytes()              # as-is
+    (row,) = csv.DictReader(io.StringIO(r.text))
+    assert (row["entity_text"], row["UMLS"]) == ("cold", "'" + EVIL)
     assert 'filename="s1_legacy_annotated.csv"' in r.headers["content-disposition"]
     for bad in (f"&user={world['alice'].id}", "&stage=retrieval", "&final=1"):
         assert c.get(f"/api/sessions/s1/export?legacy=1{bad}").status_code == 400, bad

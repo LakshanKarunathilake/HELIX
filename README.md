@@ -134,7 +134,9 @@ CLI/env overrides: `--index_path`/`KB_INDEX_PATH`, `--adapter_path`/`KB_ADAPTER_
 <summary><b>3. LLM re-ranking (optional)</b></summary>
 
 Set `ANTHROPIC_API_KEY` in the environment (or a per-session key in the Configure page),
-then enable **LLM re-ranking** for a session. Model and prompt are configurable per session;
+then enable **LLM re-ranking** for a session. An OpenAI-compatible provider needs a Base URL;
+the environment's `OPENAI_API_KEY` / `GEMINI_API_KEY` is used only when that URL equals
+`HELIX_LLM_ENV_KEY_BASE_URL`. Model and prompt are configurable per session;
 responses are cached on disk and fall back to retrieval top-1 on any error.
 </details>
 
