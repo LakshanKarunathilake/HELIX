@@ -20,7 +20,7 @@ import uuid
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import pandas as pd
 import requests
@@ -29,9 +29,10 @@ logger = logging.getLogger(__name__)
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Body, Depends, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field, ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -41,7 +42,7 @@ from eltool.provenance import classify_method
 from eltool.review import review_payload
 from eltool.hosting import auth_enabled, check_neo4j_uri, check_outbound_url, cors_origins, hosted_mode
 from eltool import decisions, invites, userdb
-from eltool.auth import (annotator_access, auth_gate, current_user, require_admin,
+from eltool.auth import (annotator_access, auth_gate, csrf_gate, current_user, require_admin,
                          session_access)
 from api import auth_routes, review_routes
 from eltool.context_upload import ContextUploadError, extract_context_zip
@@ -57,20 +58,32 @@ from eltool.session import (
     reflection_path, session_config_path, session_dir,
 )
 from eltool.store import (
-    ANNOTATOR_COL, CONFIDENCE_COL, HINT_COL, LLM_COL, ROUTE_COL, detect_delimiter,
-    find_resume_index, init_output, load_input, next_revision, save_output,
-    spreadsheet_safe_cell, write_feedback,
-    write_row,
+    ANNOTATOR_COL, CONFIDENCE_COL, HINT_COL, LLM_COL, MAX_CELL_CHARS, ROUTE_COL, copy_csv,
+    detect_delimiter, find_resume_index, init_output, load_input, load_output, next_revision,
+    save_output, spreadsheet_safe_cell, write_feedback, write_row,
 )
+
+# Request size limits. A saved value is limited to MAX_CELL_CHARS (eltool.store).
+MAX_LABEL_CHARS = 256
+MAX_CONTEXT_CHARS = 20_000
+MAX_GRAPH_IDS = 200            # candidate ids whose neighbourhoods are fetched
+MAX_DOCUMENT_CUIS = 2000       # accepted ids of one document (only links among them)
+MAX_FILE_NAME_BYTES = 150
+Cell = Annotated[str, Field(max_length=MAX_CELL_CHARS)]
 
 # Output CSVs are written by full-file read-modify-write, so concurrent saves
 # (e.g. Auto-match firing many at once) must be serialised or they clobber each
 # other's rows. One process-wide lock guards every write.
 _WRITE_LOCK = threading.Lock()
 
-app = FastAPI(title="ELTool API", version="1.0")
-# Registered before CORS so CORS is the outer layer: a 401 from the gate still
-# carries CORS headers, and preflight requests never reach the gate.
+# A hosted server publishes no API documentation.
+_NO_DOCS = ({"docs_url": None, "redoc_url": None, "openapi_url": None}
+            if hosted_mode() else {})
+app = FastAPI(title="ELTool API", version="1.0", **_NO_DOCS)
+# Registered before CORS so CORS is the outer layer: a 401 or 403 from a gate still
+# carries CORS headers, and preflight requests never reach the gates. The last one
+# registered runs first, so a caller without a login gets 401 before the origin check.
+app.middleware("http")(csrf_gate)
 app.middleware("http")(auth_gate)
 app.add_middleware(
     CORSMiddleware,
@@ -87,6 +100,15 @@ MAX_CONTEXT_UPLOAD = 50 * 1024 * 1024
 
 app.include_router(auth_routes.router)
 app.include_router(review_routes.router)
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid_request(request: Request, exc: RequestValidationError):
+    """422 without the rejected values: they may be huge, or secrets."""
+    detail = [{"type": e.get("type"), "msg": e.get("msg"),
+               "loc": [x if isinstance(x, int) else str(x)[:100] for x in e.get("loc", ())]}
+              for e in exc.errors()[:20]]
+    return JSONResponse({"detail": detail}, status_code=422)
 
 
 def _firebase_web_config() -> dict | None:
@@ -113,6 +135,13 @@ def _require_session_name(name: str) -> str:
     if not isinstance(name, str) or not SLUG_RE.fullmatch(name):
         raise HTTPException(404, "Session not found")
     return name
+
+
+def _safe_filename(name: str) -> str:
+    """The client's file name without any folders, cut (from the front, keeping the
+    extension) to a length in bytes that any filesystem accepts."""
+    base = Path(name).name
+    return base.encode("utf-8", "ignore")[-MAX_FILE_NAME_BYTES:].decode("utf-8", "ignore")
 
 
 def _out(name: str, user: userdb.User | None) -> Path:
@@ -227,12 +256,13 @@ def get_sessions(request: Request):
 async def parse_file(file: UploadFile = File(...)):
     """Upload a CSV/TSV, return columns + preview. File stored in /tmp."""
     content = await file.read()
-    tmp_path = _TMP / f"{uuid.uuid4().hex}_{file.filename}"
+    filename = _safe_filename(file.filename or "") or "upload.csv"
+    tmp_path = _TMP / f"{uuid.uuid4().hex}_{filename}"
     tmp_path.write_bytes(content)
     delimiter = detect_delimiter(tmp_path)
     df, delimiter = load_input(tmp_path, delimiter)
     return {
-        "filename": file.filename,
+        "filename": filename,
         "delimiter": delimiter,
         "columns": list(df.columns),
         "preview": df.head(5).fillna("").to_dict(orient="records"),
@@ -290,7 +320,7 @@ def create_session(req: CreateSessionRequest, admin=Depends(require_admin)):
         is_upload = False
     if not is_upload:
         raise HTTPException(400, "Uploaded file not found — please re-upload.")
-    filename = Path(req.original_filename).name
+    filename = _safe_filename(req.original_filename)
     if filename in ("", ".", ".."):
         raise HTTPException(400, "Invalid original file name.")
     sess_path = session_dir(req.session_name)
@@ -354,7 +384,8 @@ def create_session(req: CreateSessionRequest, admin=Depends(require_admin)):
     shutil.move(str(src), str(dest))
     cfg.save(session_config_path(req.session_name))
     df, _ = load_input(dest, req.delimiter)
-    init_output(_out(req.session_name, admin), df, [k.name for k in kbs], cfg.annotator)
+    with _WRITE_LOCK:
+        init_output(_out(req.session_name, admin), df, [k.name for k in kbs], cfg.annotator)
     return {"session_name": req.session_name}
 
 
@@ -385,7 +416,8 @@ def update_session(name: str, body: dict = Body(...), admin=Depends(require_admi
     try:
         cfg.save(session_config_path(name))
         df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
-        init_output(_out(name, admin), df, [k.name for k in cfg.kbs], cfg.annotator)
+        with _WRITE_LOCK:
+            init_output(_out(name, admin), df, [k.name for k in cfg.kbs], cfg.annotator)
     except ValidationError as e:
         raise HTTPException(400, _safe_validation_error(e))
     except Exception as e:
@@ -458,9 +490,8 @@ def get_progress(name: str, user=Depends(session_access)):
     cfg = _load_cfg(name)
     kb_names = [k.name for k in cfg.kbs]
     out_path = _out(name, user)
-    # Read-only + vectorised: never rewrite the output here (it fights with
-    # concurrent annotation writes and is O(n) per poll). Only initialise on
-    # first access when no output exists yet.
+    # Read-only + vectorised: never write the output here (it would fight with
+    # concurrent annotation writes and is O(n) per poll).
     if out_path.exists():
         out_df = pd.read_csv(out_path, dtype=str, keep_default_na=False)
         # A layer written before a KB was added has no column for it yet:
@@ -470,7 +501,7 @@ def get_progress(name: str, user=Depends(session_access)):
                 out_df[kb] = ""
     else:
         df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
-        out_df = init_output(out_path, df, kb_names, _who(cfg, user))
+        out_df = load_output(out_path, df, kb_names)
     total = len(out_df)
     if kb_names and total:
         filled = pd.Series(True, index=out_df.index)
@@ -567,7 +598,7 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
     df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
     if idx < 0 or idx >= len(df):
         raise HTTPException(404, "Row index out of range")
-    out_df = init_output(_out(name, user), df, [k.name for k in cfg.kbs], _who(cfg, user))
+    out_df = load_output(_out(name, user), df, [k.name for k in cfg.kbs])
     row = df.iloc[idx].fillna("").to_dict()
 
     context_text: str | None = None
@@ -647,8 +678,8 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
 
 class BatchUpdate(BaseModel):
     idx: int
-    annotations: dict[str, str]
-    llm_used: str | None = None
+    annotations: dict[str, Cell]
+    llm_used: Cell | None = None
 
 
 class BatchAnnotateRequest(BaseModel):
@@ -690,19 +721,19 @@ def save_rows_batch(name: str, req: BatchAnnotateRequest, user=Depends(annotator
 
 
 class AnnotateRequest(BaseModel):
-    annotations: dict[str, str]
-    llm_used: str | None = None      # e.g. "openai/gpt-4o" when the LLM pick was accepted
+    annotations: dict[str, Cell]
+    llm_used: Cell | None = None     # e.g. "openai/gpt-4o" when the LLM pick was accepted
     # Pilot-study signals. The UI reports what it observed; the method label is
     # derived server-side (eltool.provenance) and the condition comes from the
     # session config, so neither can be mislabelled by the client.
     elapsed_ms: int | None = None       # time on the row, ms
     selected_rank: int | None = None    # 1-based rank of the committed candidate
-    top1_id: str | None = None          # what retrieval ranked first
+    top1_id: Cell | None = None         # what retrieval ranked first
     user_interacted: bool = False       # annotator touched the UI before commit
     manual_entry: bool = False          # id typed by hand rather than picked
     panels: list[str] | None = None     # UI panels opened on the row (feedback sessions)
     # What the LLM banner showed (C4). None = nothing shown (cache miss / error).
-    llm_id: str | None = None
+    llm_id: Cell | None = None
     llm_confidence: float | None = None
     # Set by the Auto-annotate modal's bulk save: the values came from a script,
     # so the decision log records actor "auto_annotate" and the row does not count
@@ -765,6 +796,8 @@ def _provenance_for(cfg, req: AnnotateRequest) -> dict[str, str] | None:
 def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_access)):
     cfg = _load_cfg(name)
     df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
+    if not 0 <= idx < len(df):
+        raise HTTPException(404, "Row index out of range")
     if user is not None:
         _check_annotations(req.annotations, [k.name for k in cfg.kbs])
     out_path = _out(name, user)
@@ -841,7 +874,7 @@ def save_feedback(name: str, idx: int, req: FeedbackRequest, user=Depends(annota
 
 class ReflectionRequest(BaseModel):
     ranking: list[str]      # every hint code, most useful first
-    comment: str = ""
+    comment: Cell = ""
 
 
 @app.get("/api/sessions/{name}/reflection")
@@ -965,6 +998,14 @@ def lookup_entity(name: str, kb_name: str, entity_id: str, user=Depends(session_
 
 # ── auto-annotate ─────────────────────────────────────────────────────────────
 
+def _require_unchanged(name: str, cfg: SessionConfig) -> None:
+    """Called under the write lock after work done outside it: the session must
+    still exist (404) with the same settings (409), or nothing is written."""
+    if _load_cfg(name) != cfg:
+        raise HTTPException(409, "This session's settings changed while this was running; "
+                                 "nothing more was written. Run it again.")
+
+
 @app.post("/api/sessions/{name}/auto-annotate")
 def auto_annotate_session(name: str, skip_annotated: bool = True,
                           user=Depends(annotator_access)):
@@ -1029,6 +1070,7 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
             # only KBs still blank are written, and a row filled meanwhile is skipped
             # (no write, no log entry, so a human decision stays human).
             with _WRITE_LOCK, _decision_log(user) as tx:
+                _require_unchanged(name, cfg)
                 out_df = init_output(out_path, df, kb_names, who)
                 now_done = all(str(out_df.at[idx, kb] or "").strip() for kb in kb_names)
                 if skip_annotated:
@@ -1060,7 +1102,7 @@ def _get_reranker(model: str, top_n: int, prompt: str | None, api_key: str | Non
         # Same outbound guard as KB URLs; a blocked URL degrades like any
         # other re-rank failure instead of a 500.
         try:
-            check_outbound_url(base_url)
+            check_outbound_url(base_url)      # kept as typed: the key rule compares it
         except UnsafeURLError as e:
             raise LLMRerankError(f"llm_base_url: {e}") from e
     key = (provider, base_url or "", model, top_n, prompt or "", api_key or "", cache_only)
@@ -1083,11 +1125,11 @@ def _fuse_candidates(dense, lexical):
 
 
 class CandidateRequest(BaseModel):
-    label: str
+    label: str = Field(max_length=MAX_LABEL_CHARS)
     kb_name: str
     enable_dense: bool = True
     enable_lexical: bool = True
-    context: str | None = None
+    context: str | None = Field(default=None, max_length=MAX_CONTEXT_CHARS)
 
 
 @app.post("/api/sessions/{name}/candidates")
@@ -1204,8 +1246,8 @@ def graph_test(req: GraphTestRequest):
 
 
 class GraphCandidateRequest(BaseModel):
-    ids: list[str] = []
-    neighbor_limit: int = 25
+    ids: list[Cell] = Field(default_factory=list, max_length=MAX_GRAPH_IDS)
+    neighbor_limit: int = Field(default=25, ge=1, le=100)
 
 
 @app.post("/api/sessions/{name}/graph/candidates")
@@ -1223,7 +1265,7 @@ def graph_candidates(name: str, req: GraphCandidateRequest, user=Depends(session
 
 
 class GraphDocumentRequest(BaseModel):
-    cuis: list[str] = []
+    cuis: list[Cell] = Field(default_factory=list, max_length=MAX_DOCUMENT_CUIS)
 
 
 @app.post("/api/sessions/{name}/graph/document")
@@ -1305,7 +1347,7 @@ def graph_optimize(name: str, req: GraphOptimizeRequest, user=Depends(annotator_
         raise HTTPException(404, "Row index out of range")
     doc_id = str(df.iloc[req.idx].get(cfg.doc_id_col, "")).strip()
     same = df.index[df[cfg.doc_id_col].astype(str).str.strip() == doc_id].tolist()
-    out_df = init_output(_out(name, user), df, [k.name for k in cfg.kbs], _who(cfg, user))
+    out_df = load_output(_out(name, user), df, [k.name for k in cfg.kbs])
     fixed, saved = _saved_pins(out_df, same, kb_cfg.name)
 
     # retrieve candidate IDs per unsaved mention (top-N, capped to the LLM/graph budget)
@@ -1372,62 +1414,68 @@ def graph_optimize_all(name: str, skip_annotated: bool = True,
     except GraphError as e:
         return {"enabled": True, "error": str(e)}
 
-    with _WRITE_LOCK:
-        out_df = init_output(out_path, df, [k.name for k in cfg.kbs], who)
+    # Retrieval and graph queries are slow, so they run without the write lock,
+    # against a snapshot of the layer. Saves made meanwhile are checked for below.
+    kb_names = [k.name for k in cfg.kbs]
+    snapshot = load_output(out_path, df, kb_names)
 
-        for doc_id, group in df.groupby(df[cfg.doc_id_col].astype(str).str.strip()):
-            if not str(doc_id).strip():
+    for doc_id, group in df.groupby(df[cfg.doc_id_col].astype(str).str.strip()):
+        if not str(doc_id).strip():
+            continue
+        idxs = list(group.index)
+        fixed: dict[int, str] = {}
+        mention_candidates: list[tuple[int, list[str]]] = []
+        labels: dict[int, str] = {int(i): str(df.at[i, cfg.label_column] or "").strip() for i in idxs}
+        for i in idxs:
+            existing = str(snapshot.at[i, kb] or "").strip()
+            # pin existing annotations: they anchor but never move. A multi-id
+            # annotation ("D010051|D001943") anchors through each of its ids.
+            if skip_annotated and existing and existing != "NIL":
+                fixed[int(i)] = existing
                 continue
-            idxs = list(group.index)
-            fixed: dict[int, str] = {}
-            mention_candidates: list[tuple[int, list[str]]] = []
-            labels: dict[int, str] = {int(i): str(df.at[i, cfg.label_column] or "").strip() for i in idxs}
-            for i in idxs:
-                existing = str(out_df.at[i, kb] or "").strip()
-                # pin existing annotations: they anchor but never move. A multi-id
-                # annotation ("D010051|D001943") anchors through each of its ids.
-                if skip_annotated and existing and existing != "NIL":
-                    fixed[int(i)] = existing
-                    continue
-                if skip_annotated and existing:   # NIL → leave as-is, don't optimise
-                    continue
-                label = str(df.at[i, cfg.label_column] or "").strip()
-                if not label:
-                    continue
-                fused = _retrieve_fused(kb_cfg, label)
-                mention_candidates.append((int(i), [(c.id, c.score) for c in fused[:top_n]]))
-
-            if not mention_candidates:
+            if skip_annotated and existing:   # NIL → leave as-is, don't optimise
                 continue
-            try:
-                res = gc.optimize_selection(mention_candidates, fixed=fixed, pin_threshold=cfg.graph_pin_threshold,
-                                            switch_margin=cfg.graph_switch_margin, labels=labels)
-            except GraphError as e:
-                return {"enabled": True, "error": str(e), "documents": docs_done}
-            metrics.record_graph(
-                name, doc=str(doc_id), mentions=len(mention_candidates),
-                nodes=res.get("nodes_queried", 0), edges=res.get("edges_found", 0),
-                query_ms=res.get("query_ms", 0.0), iterations=res.get("iterations", 0),
-                changed=res.get("changed", 0),
-                edges_before=res.get("edges_before", 0), edges_after=res.get("edges_after", 0),
-            )
-            for sidx, cui in res["selections"].items():
-                updates.append({"idx": int(sidx), "cui": cui})
-            edges_before_total += res["edges_before"]
-            edges_after_total += res["edges_after"]
-            docs_done += 1
+            label = str(df.at[i, cfg.label_column] or "").strip()
+            if not label:
+                continue
+            fused = _retrieve_fused(kb_cfg, label)
+            mention_candidates.append((int(i), [(c.id, c.score) for c in fused[:top_n]]))
 
-        # single atomic write of everything
-        with _decision_log(user) as tx:
-            kb_names = [k.name for k in cfg.kbs]
-            for u in updates:
-                if tx:
-                    after, before = _row_states(out_df, u["idx"], kb_names, {kb: u["cui"]})
-                    tx.add(name, u["idx"], user.id, "auto_match", "auto", after, before)
-                out_df.at[u["idx"], ANNOTATOR_COL] = who
-                out_df.at[u["idx"], LLM_COL] = ""        # graph-driven, not LLM
-                out_df.at[u["idx"], kb] = u["cui"]
-            save_output(out_path, out_df)
+        if not mention_candidates:
+            continue
+        try:
+            res = gc.optimize_selection(mention_candidates, fixed=fixed, pin_threshold=cfg.graph_pin_threshold,
+                                        switch_margin=cfg.graph_switch_margin, labels=labels)
+        except GraphError as e:
+            return {"enabled": True, "error": str(e), "documents": docs_done}
+        metrics.record_graph(
+            name, doc=str(doc_id), mentions=len(mention_candidates),
+            nodes=res.get("nodes_queried", 0), edges=res.get("edges_found", 0),
+            query_ms=res.get("query_ms", 0.0), iterations=res.get("iterations", 0),
+            changed=res.get("changed", 0),
+            edges_before=res.get("edges_before", 0), edges_after=res.get("edges_after", 0),
+        )
+        for sidx, cui in res["selections"].items():
+            updates.append({"idx": int(sidx), "cui": cui})
+        edges_before_total += res["edges_before"]
+        edges_after_total += res["edges_after"]
+        docs_done += 1
+
+    # single atomic write of everything
+    with _WRITE_LOCK, _decision_log(user) as tx:
+        _require_unchanged(name, cfg)
+        out_df = init_output(out_path, df, kb_names, who)
+        # a row someone saved while this ran is theirs: leave it alone
+        updates = [u for u in updates
+                   if str(out_df.at[u["idx"], kb] or "") == str(snapshot.at[u["idx"], kb] or "")]
+        for u in updates:
+            if tx:
+                after, before = _row_states(out_df, u["idx"], kb_names, {kb: u["cui"]})
+                tx.add(name, u["idx"], user.id, "auto_match", "auto", after, before)
+            out_df.at[u["idx"], ANNOTATOR_COL] = who
+            out_df.at[u["idx"], LLM_COL] = ""        # graph-driven, not LLM
+            out_df.at[u["idx"], kb] = u["cui"]
+        save_output(out_path, out_df)
 
     return {
         "enabled": True,
@@ -1464,7 +1512,7 @@ def document_mentions(name: str, idx: int = -1, doc_id: str = "",
         raise HTTPException(400, "This session has no doc_id_col configured.")
     df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
     kb_names = [k.name for k in cfg.kbs]
-    out_df = init_output(_out(name, user), df, kb_names, _who(cfg, user))
+    out_df = load_output(_out(name, user), df, kb_names)
 
     if not doc_id:
         if idx < 0 or idx >= len(df):
@@ -1488,7 +1536,7 @@ def document_mentions(name: str, idx: int = -1, doc_id: str = "",
 
 class TestKBRequest(BaseModel):
     kb_config: dict[str, Any]
-    label: str = "test"
+    label: str = Field(default="test", max_length=MAX_LABEL_CHARS)
     session_name: str | None = None
 
 
@@ -1593,9 +1641,10 @@ def snapshot_stage(name: str, stage: str, user=Depends(annotator_access)):
     if not _STAGE_RE.fullmatch(stage):
         raise HTTPException(400, "Invalid stage name.")
     src = _out(name, user)
-    if not src.exists():
-        raise HTTPException(404, "No output file yet")
-    shutil.copy(src, output_snapshot_path(name, stage, user.id if user else None))
+    with _WRITE_LOCK:
+        if not src.exists():
+            raise HTTPException(404, "No output file yet")
+        copy_csv(src, output_snapshot_path(name, stage, user.id if user else None))
     return {"ok": True, "stage": stage}
 
 
@@ -1641,7 +1690,8 @@ def export_csv(name: str, request: Request, stage: str = "", user: int | None = 
         path = output_csv_path(name, None)
         if not path.exists():
             raise HTTPException(404, "This session has no legacy annotated.csv")
-        return _csv_download(path.read_bytes(), f"{name}_legacy_annotated.csv")
+        return _csv_download(_spreadsheet_safe_csv(path.read_bytes()),
+                             f"{name}_legacy_annotated.csv")
     layer = _export_layer(caller, user)
     if stage:
         if not _STAGE_RE.fullmatch(stage):
@@ -1651,9 +1701,18 @@ def export_csv(name: str, request: Request, stage: str = "", user: int | None = 
     else:
         path = output_csv_path(name, layer)
         fname = f"{name}_annotated.csv"
-    if not path.exists():
+    # A snapshot, or another user's layer, must exist. The caller's own may not
+    # yet: it is then shown as it stands, without creating it.
+    if not path.exists() and (stage or user is not None):
         raise HTTPException(404, "No output file for that stage yet")
-    data = _spreadsheet_safe_csv(path) if caller is not None else path.read_bytes()
+    if stage:
+        raw = path.read_bytes()
+    else:       # reconciled in memory, e.g. with a KB added since the last save
+        cfg = _load_cfg(name)
+        df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
+        layer_df = load_output(path, df, [k.name for k in cfg.kbs])
+        raw = layer_df.to_csv(index=False).encode("utf-8")
+    data = _spreadsheet_safe_csv(raw) if caller is not None else raw
     return _csv_download(data, fname)
 
 
@@ -1665,10 +1724,9 @@ def _csv_download(data: bytes, fname: str) -> StreamingResponse:
     )
 
 
-def _spreadsheet_safe_csv(path: Path) -> bytes:
+def _spreadsheet_safe_csv(data: bytes) -> bytes:
     """A layer CSV with every cell passed through ``spreadsheet_safe_cell``."""
-    with open(path, newline="", encoding="utf-8") as f:
-        rows = list(csv.reader(f))
+    rows = list(csv.reader(io.StringIO(data.decode("utf-8"), newline="")))
     buf = io.StringIO()
     out = csv.writer(buf, lineterminator="\n")
     for row in rows:

@@ -17,7 +17,11 @@ import eltool.session as session_mod
 
 ROLES = ("admin", "reviewer", "annotator")
 AUTH_SESSION_DAYS = 14
-SCHEMA_VERSION = 2
+# A login session unused for this long ends, however much of the 14 days is left.
+AUTH_IDLE_HOURS = 24
+# "last seen" is written at most this often, so reading does not mean writing
+_TOUCH_EVERY = timedelta(minutes=5)
+SCHEMA_VERSION = 3
 # added to ``adjudications`` in version 2; NULL on decisions saved before it
 _V2_COLUMNS = ("basis", "source_users", "based_on")
 # SQLite fails the switch to WAL with "database is locked", without waiting, when
@@ -49,7 +53,8 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     token_hash TEXT PRIMARY KEY,
     user_id    INTEGER NOT NULL REFERENCES users(id),
     created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    last_seen_at TEXT
 );
 CREATE TABLE IF NOT EXISTS memberships (
     session_name TEXT NOT NULL,
@@ -131,6 +136,10 @@ def _upgrade(conn: sqlite3.Connection) -> None:
         for column in _V2_COLUMNS:
             if column not in present:
                 conn.execute(f"ALTER TABLE adjudications ADD COLUMN {column} TEXT")
+        # version 3; NULL on sessions made before it, which then age from creation
+        present = {r["name"] for r in conn.execute("PRAGMA table_info(auth_sessions)")}
+        if "last_seen_at" not in present:
+            conn.execute("ALTER TABLE auth_sessions ADD COLUMN last_seen_at TEXT")
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -383,30 +392,58 @@ def touch_login(user_id: int) -> None:
 
 
 def create_auth_session(user_id: int) -> str:
-    """Start a login session; returns the raw token (only its hash is stored)."""
+    """Start a login session, ending the user's earlier ones; returns the raw token
+    (only its hash is stored)."""
     token = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc)
     expires = now + timedelta(days=AUTH_SESSION_DAYS)
     conn = connect()
     try:
         with conn:
-            conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (_now(),))
+            conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ? OR user_id = ?",
+                         (_now(), user_id))
             conn.execute(
-                "INSERT INTO auth_sessions (token_hash, user_id, created_at, expires_at) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO auth_sessions "
+                "(token_hash, user_id, created_at, expires_at, last_seen_at) "
+                "VALUES (?, ?, ?, ?, ?)",
                 (token_hash(token), user_id, now.isoformat(timespec="seconds"),
-                 expires.isoformat(timespec="seconds")))
+                 expires.isoformat(timespec="seconds"), now.isoformat(timespec="seconds")))
     finally:
         conn.close()
     return token
 
 
 def user_for_token(token: str) -> User | None:
-    """The active user a login token belongs to; None if unknown or expired."""
-    return _one(
-        "SELECT u.* FROM auth_sessions s JOIN users u ON u.id = s.user_id "
-        "WHERE s.token_hash = ? AND s.expires_at > ? AND u.active = 1",
-        (token_hash(token), _now()))
+    """The active user a login token belongs to; None if unknown, expired or idle
+    for ``AUTH_IDLE_HOURS``. Using a session keeps it alive."""
+    now = datetime.now(timezone.utc)
+    idle_since = (now - timedelta(hours=AUTH_IDLE_HOURS)).isoformat(timespec="seconds")
+    hashed = token_hash(token)
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT u.*, COALESCE(s.last_seen_at, s.created_at) AS seen "
+            "FROM auth_sessions s JOIN users u ON u.id = s.user_id "
+            "WHERE s.token_hash = ? AND s.expires_at > ? AND u.active = 1 "
+            "AND COALESCE(s.last_seen_at, s.created_at) > ?",
+            (hashed, _now(), idle_since)).fetchone()
+        if row is not None and row["seen"] <= (now - _TOUCH_EVERY).isoformat(timespec="seconds"):
+            _touch_auth_session(conn, hashed, now)
+        return _user(row)
+    finally:
+        conn.close()
+
+
+def _touch_auth_session(conn: sqlite3.Connection, hashed: str, now: datetime) -> None:
+    """Record that a session was used. Best effort: while another writer holds the
+    database this request goes on, and a later one records it."""
+    try:
+        conn.execute("PRAGMA busy_timeout = 100")
+        with conn:
+            conn.execute("UPDATE auth_sessions SET last_seen_at = ? WHERE token_hash = ?",
+                         (now.isoformat(timespec="seconds"), hashed))
+    except sqlite3.OperationalError:
+        pass
 
 
 def delete_auth_session(token: str) -> None:

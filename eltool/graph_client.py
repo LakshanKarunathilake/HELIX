@@ -37,6 +37,10 @@ from eltool.hosting import UnsafeURLError, check_neo4j_uri
 logger = logging.getLogger(__name__)
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Limits on one neighbourhood request, and on how long any query may run.
+MAX_CANDIDATE_IDS = 200
+MAX_NEIGHBOR_LIMIT = 100
+QUERY_TIMEOUT_SECONDS = 30
 _NON_ALNUM = re.compile(r"[^0-9a-z]+")
 
 
@@ -269,12 +273,12 @@ class Neo4jGraphClient:
             except ImportError as e:  # pragma: no cover
                 raise GraphError("neo4j driver not installed (pip install neo4j).") from e
             try:
-                check_neo4j_uri(self.uri)
+                uri = check_neo4j_uri(self.uri)
             except UnsafeURLError as e:
                 raise GraphError(str(e)) from e
             try:
                 self._driver = GraphDatabase.driver(
-                    self.uri, auth=(self.user, self.password), connection_timeout=10,
+                    uri, auth=(self.user, self.password), connection_timeout=10,
                 )
                 self._driver.verify_connectivity()
             except Exception as e:
@@ -285,8 +289,10 @@ class Neo4jGraphClient:
     def _run(self, cypher: str, **params) -> list[dict[str, Any]]:
         driver = self._driver_lazy()
         try:
+            from neo4j import Query
+            query = Query(cypher, timeout=QUERY_TIMEOUT_SECONDS)
             with driver.session(database=self.database) as sess:
-                return [r.data() for r in sess.run(cypher, **params)]
+                return [r.data() for r in sess.run(query, **params)]
         except GraphError:
             raise
         except Exception as e:
@@ -305,9 +311,10 @@ class Neo4jGraphClient:
         """How the candidate CUIs connect to each other and to their 1-hop neighbors.
 
         Composite ids are matched through each of their parts (see ``id_parts``)."""
-        m = _IdMap(ids)
+        m = _IdMap(list(ids)[:MAX_CANDIDATE_IDS])
         if not m.ids:
             return GraphResult()
+        neighbor_limit = max(1, min(MAX_NEIGHBOR_LIMIT, int(neighbor_limit)))
         s = self.schema
         L, P, R, RP, N = s.node_label, s.id_prop, s.rel_type, s.rel_prop, s.name_prop
         rf, rparams = s.rel_filter("r")

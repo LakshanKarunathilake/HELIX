@@ -10,6 +10,9 @@ import os
 import socket
 from urllib.parse import urlsplit
 
+from urllib3.exceptions import LocationParseError
+from urllib3.util import Url, parse_url
+
 _HTTP_SCHEMES = {"http", "https"}
 _NEO4J_ALL = {"bolt", "bolt+s", "bolt+ssc", "neo4j", "neo4j+s", "neo4j+ssc"}
 _NEO4J_ENCRYPTED = {"bolt+s", "bolt+ssc", "neo4j+s", "neo4j+ssc"}
@@ -43,19 +46,39 @@ def cors_origins() -> list[str]:
     return [] if hosted_mode() else ["*"]
 
 
+def _reject_ambiguous(url: str) -> None:
+    """Refuse characters that URL parsers read differently from one another."""
+    if "\\" in url:
+        raise UnsafeURLError("URL must not contain a backslash")
+    if any(c.isspace() or not c.isprintable() for c in url):
+        raise UnsafeURLError("URL must not contain spaces or control characters")
+    if "@" in url:
+        raise UnsafeURLError("URL must not contain '@' (user names in URLs are not allowed)")
+
+
 def _parse(url: str, allowed_schemes: set[str]):
+    """``(scheme, host, port, rebuilt URL)``, only when ``urlsplit`` and urllib3
+    (which sends the request) read the same scheme, host and port."""
+    _reject_ambiguous(url)
     try:
-        parts = urlsplit(url.strip())
+        parts = urlsplit(url)
         host = (parts.hostname or "").lower()
         port = parts.port
-    except ValueError as e:
+        sent = parse_url(url)
+    except (ValueError, LocationParseError) as e:
         raise UnsafeURLError(f"Invalid URL: {e}") from e
     scheme = parts.scheme.lower()
     if scheme not in allowed_schemes:
         raise UnsafeURLError(f"URL scheme '{scheme}' is not allowed")
     if not host:
         raise UnsafeURLError("URL has no host")
-    return scheme, host, port or _DEFAULT_PORTS[scheme]
+    sent_host = (sent.host or "").lower()
+    if ((sent.scheme or "").lower() != scheme or sent.auth is not None
+            or sent_host.strip("[]") != host or sent.port != port):
+        raise UnsafeURLError("URL is ambiguous: it can be read as more than one address")
+    rebuilt = Url(scheme=scheme, host=sent_host, port=sent.port,
+                  path=sent.path, query=sent.query).url
+    return scheme, host, port or _DEFAULT_PORTS[scheme], rebuilt
 
 
 def _require_public(host: str) -> None:
@@ -64,7 +87,7 @@ def _require_public(host: str) -> None:
     except ValueError:
         try:
             infos = socket.getaddrinfo(host, None)
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             raise UnsafeURLError(f"Cannot resolve host '{host}'") from e
         try:
             addrs = [ipaddress.ip_address(i[4][0].split("%")[0]) for i in infos]
@@ -81,22 +104,24 @@ def _require_public(host: str) -> None:
             raise UnsafeURLError(f"Host '{host}' resolves to a non-public address")
 
 
-def _check(url: str, schemes: set[str], hosted_schemes: set[str]) -> None:
-    scheme, host, port = _parse(url, schemes)
+def _check(url: str, schemes: set[str], hosted_schemes: set[str]) -> str:
+    scheme, host, port, rebuilt = _parse(url, schemes)
     if not hosted_mode():
-        return
+        return rebuilt
     if f"{host}:{port}" in url_allowlist():
-        return
+        return rebuilt
     if scheme not in hosted_schemes:
         raise UnsafeURLError(f"URL scheme '{scheme}' is not allowed on a hosted server")
     _require_public(host)
+    return rebuilt
 
 
-def check_outbound_url(url: str) -> None:
-    """Validate a KB URL (http/https)."""
-    _check(url, _HTTP_SCHEMES, {"https"})
+def check_outbound_url(url: str) -> str:
+    """Validate a KB or model URL (http/https). Returns the URL to send to,
+    rebuilt from the parsed parts; callers must use it instead of ``url``."""
+    return _check(url, _HTTP_SCHEMES, {"https"})
 
 
-def check_neo4j_uri(uri: str) -> None:
-    """Validate a Neo4j connection URI."""
-    _check(uri, _NEO4J_ALL, _NEO4J_ENCRYPTED)
+def check_neo4j_uri(uri: str) -> str:
+    """Validate a Neo4j connection URI. Returns the URI to connect to."""
+    return _check(uri, _NEO4J_ALL, _NEO4J_ENCRYPTED)

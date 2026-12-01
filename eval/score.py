@@ -185,7 +185,9 @@ def main() -> None:
     reranker = None
     if "hybrid_llm" in configs:
         lc = cfg.get("llm", {})
-        reranker = LLMReranker(model=lc.get("model", "claude-haiku-4-5"), top_n=lc.get("top_n", 10))
+        # a failed call falls back silently to hybrid order, so ride out brief errors
+        reranker = LLMReranker(model=lc.get("model", "claude-haiku-4-5"),
+                               top_n=lc.get("top_n", 10), max_retries=2)
 
     res = run_eval(rows, query_fn, configs, top_k, reranker)
     print_report(res)

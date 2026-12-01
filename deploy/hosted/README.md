@@ -78,10 +78,21 @@ of the other values.
   always allowed.
 * `HELIX_NOTICE`: the data source notice. Leave it empty to show the MeSH attribution (step 4).
 * `ANTHROPIC_API_KEY`: for the LLM features.
+* `HELIX_LLM_ENV_KEY_BASE_URL`: if the server holds an OpenAI-compatible key
+  (`OPENAI_API_KEY`, passed to `api` by an override file), the one base URL, exactly as
+  sessions type it, that may receive it. Sessions with another base URL need their own key,
+  and a blank base URL is refused. At most 3 model calls run at once
+  (`HELIX_LLM_MAX_CONCURRENCY`).
 * `BACKUP_DIR`: where backups go (step 7).
 
 The compose file turns accounts on for you (`HELIX_AUTH=1`); there is no shared password in
 front of the site any more.
+
+The API accepts changes (saving, sign-in, uploads) only from pages whose origin (scheme, host
+and port) is `HELIX_PUBLIC_URL`, which the compose file sets to `https://<HELIX_DOMAIN>`.
+Opening the site under any other address gives read-only errors (403). A sign-in lasts at most
+14 days, ends after 24 hours without use, and signing in again signs out the user's other
+browsers.
 
 ## 4. Demo data
 

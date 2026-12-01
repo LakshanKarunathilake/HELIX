@@ -13,10 +13,11 @@ import io
 from collections import Counter
 from collections.abc import Collection
 from pathlib import Path
+from typing import Annotated
 
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from eltool import decisions, userdb
 from eltool.adjudication import RowState, export_reason, options, row_state, snapshot
@@ -27,7 +28,7 @@ from eltool.answers import (
 from eltool.auth import require_reviewer, session_access
 from eltool.config import SessionConfig
 from eltool.hosting import auth_enabled
-from eltool.store import load_input, spreadsheet_safe_cell
+from eltool.store import MAX_CELL_CHARS, load_input, spreadsheet_safe_cell
 
 router = APIRouter()
 
@@ -213,8 +214,8 @@ class AdjudicationRequest(BaseModel):
     """A reviewer's answer for one row. How it was reached is derived here, so
     any ``basis`` or ``source_users`` the client sends is ignored."""
     row_idx: int
-    kb_values: dict[str, str]
-    note: str = ""
+    kb_values: dict[str, Annotated[str, Field(max_length=MAX_CELL_CHARS)]]
+    note: str = Field(default="", max_length=MAX_CELL_CHARS)
     version: str          # the row's version on the screen the reviewer decided from
 
 

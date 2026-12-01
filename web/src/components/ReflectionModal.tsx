@@ -88,6 +88,7 @@ export function ReflectionModal({ options, existing, onSave, onClose }: Props) {
               className="input w-full mt-1 text-sm"
               rows={4}
               value={comment}
+              maxLength={4096}
               onChange={e => setComment(e.target.value)}
               placeholder="e.g. the graph view helped separate the two enzymes; list position misled me on abbreviations…"
             />

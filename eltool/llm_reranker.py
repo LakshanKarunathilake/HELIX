@@ -24,6 +24,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -33,6 +34,14 @@ logger = logging.getLogger(__name__)
 DEFAULT_MODEL = "claude-haiku-4-5"   # throughput default; compare vs Sonnet/Opus in eval
 DEFAULT_TOP_N = 10
 MAX_CONTEXT_CHARS = 4000             # trim long documents before sending
+
+# At most this many model requests run at once in one process. A further caller
+# waits briefly, then gets the usual "re-rank unavailable" error, so a burst
+# cannot tie up every API worker thread. A threading semaphore, not an asyncio
+# one: rank() is blocking code that runs on worker threads and in scripts.
+MAX_CONCURRENT_CALLS = max(1, int(os.environ.get("HELIX_LLM_MAX_CONCURRENCY") or "3"))
+LLM_QUEUE_SECONDS = 5.0
+_LLM_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_CALLS)
 
 _CACHE_DIR = Path(os.environ.get("HELIX_LLM_CACHE_DIR",
                                  Path.home() / ".cache" / "helix_llm_rerank"))
@@ -127,6 +136,7 @@ class LLMReranker:
         timeout: float = 30.0,
         temperature: float | None = None,
         cache_only: bool = False,
+        max_retries: int = 0,     # a request being served must not retry; scripts may
     ):
         self.provider = (provider or "anthropic").lower()
         self.model = model or DEFAULT_MODEL
@@ -135,16 +145,23 @@ class LLMReranker:
         self.use_cache = use_cache
         self.temperature = temperature
         self.cache_only = cache_only
-        self.base_url = base_url or None
+        self.max_retries = max_retries
+        self.base_url = (base_url or "").strip() or None
         self.system_prompt = (system_prompt or "").strip() or DEFAULT_SYSTEM_PROMPT
         self._api_key = api_key or self._default_key()
         self._client = None  # lazily created
 
     def _default_key(self) -> str | None:
         if self.provider == "openai":
+            # The base URL is chosen by whoever configured the session, so the
+            # server's key goes only to the one address the operator named.
+            trusted = os.environ.get("HELIX_LLM_ENV_KEY_BASE_URL", "").strip()
+            if not trusted or self.base_url != trusted:
+                return None
             # one openai-compatible backend covers OpenAI, Gemini (compat endpoint),
             # Azure, Ollama, vLLM, ... — resolve the most likely key.
             return os.environ.get("OPENAI_API_KEY") or os.environ.get("GEMINI_API_KEY")
+        # The Anthropic client is never given a session's base URL.
         return os.environ.get("ANTHROPIC_API_KEY")
 
     # ── public API ───────────────────────────────────────────────────────────
@@ -176,11 +193,16 @@ class LLMReranker:
     def _client_lazy(self):
         if self._client is not None:
             return self._client
+        if self.provider == "openai" and not self.base_url:
+            raise LLMRerankError(
+                "Set a Base URL for the OpenAI-compatible provider (a blank one is "
+                "not sent anywhere)."
+            )
         if not self._api_key:
             raise LLMRerankError(
-                f"No API key found for provider '{self.provider}' — set the key "
-                f"(ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY) or a "
-                f"per-session key."
+                f"No API key for provider '{self.provider}' — enter a per-session key. "
+                f"The server's own key is used only with ANTHROPIC_API_KEY, or for the "
+                f"one Base URL in HELIX_LLM_ENV_KEY_BASE_URL."
             )
         if self.provider == "openai":
             try:
@@ -189,20 +211,20 @@ class LLMReranker:
                 raise LLMRerankError("openai SDK is not installed (pip install openai).") from e
             import httpx  # an openai dependency
             kwargs: dict[str, Any] = {
-                "api_key": self._api_key, "timeout": self.timeout,
+                "api_key": self._api_key, "timeout": self.timeout, "max_retries": self.max_retries,
+                "base_url": self.base_url,           # e.g. Gemini's OpenAI-compat endpoint
                 # Never follow a redirect: it would take the key (and the
                 # request) to a host the outbound URL guard never checked.
                 "http_client": httpx.Client(follow_redirects=False, timeout=self.timeout),
             }
-            if self.base_url:
-                kwargs["base_url"] = self.base_url   # e.g. Gemini's OpenAI-compat endpoint
             self._client = OpenAI(**kwargs)
         else:
             try:
                 import anthropic
             except ImportError as e:  # pragma: no cover
                 raise LLMRerankError("anthropic SDK is not installed.") from e
-            self._client = anthropic.Anthropic(api_key=self._api_key, timeout=self.timeout)
+            self._client = anthropic.Anthropic(api_key=self._api_key, timeout=self.timeout,
+                                               max_retries=self.max_retries)
         return self._client
 
     # shared schema + prompt + result assembly across providers -----------------
@@ -254,9 +276,15 @@ class LLMReranker:
     def _request(self, user_text: str, schema: dict[str, Any],
                  tool_name: str = "select_entity") -> dict[str, Any]:
         """Single provider-dispatching request path; returns the tool-call arguments."""
-        if self.provider == "openai":
-            return self._request_openai(user_text, schema, tool_name)
-        return self._request_anthropic(user_text, schema, tool_name)
+        slots = _LLM_SLOTS
+        if not slots.acquire(timeout=LLM_QUEUE_SECONDS):
+            raise LLMRerankError("The model is busy with other requests — try again shortly.")
+        try:
+            if self.provider == "openai":
+                return self._request_openai(user_text, schema, tool_name)
+            return self._request_anthropic(user_text, schema, tool_name)
+        finally:
+            slots.release()
 
     def _request_anthropic(self, user_text, schema, tool_name) -> dict[str, Any]:
         client = self._client_lazy()

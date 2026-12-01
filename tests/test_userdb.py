@@ -65,7 +65,7 @@ def test_schema_is_idempotent(auth_env):
     tables = {r["name"] for r in c2.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"users", "invites", "auth_sessions", "memberships",
             "decisions", "adjudications"} <= tables
-    assert c2.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert c2.execute("PRAGMA user_version").fetchone()[0] == 3
     assert c2.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     assert c2.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
     c2.close()
@@ -162,7 +162,9 @@ def _open_from_threads(count=8):
 
 
 def _assert_v2(conn):
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == userdb.SCHEMA_VERSION
+    sessions = [r["name"] for r in conn.execute("PRAGMA table_info(auth_sessions)")]
+    assert sessions.count("last_seen_at") == 1
     columns = [r["name"] for r in conn.execute("PRAGMA table_info(adjudications)")]
     for name in ("basis", "source_users", "based_on"):
         assert columns.count(name) == 1

@@ -26,6 +26,10 @@ services:
       # Shown on every page. NLM asks for this attribution with MeSH data.
       HELIX_NOTICE: "${HELIX_NOTICE:-Demo data: Medical Subject Headings (MeSH) 2026. Courtesy of the U.S. National Library of Medicine. It may not reflect the most current data available from NLM. NLM does not endorse this service.}"
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # The one OpenAI-compatible base URL that may receive the server's own key
+      # (OPENAI_API_KEY). Empty: sessions must bring their own key.
+      HELIX_LLM_ENV_KEY_BASE_URL: ${HELIX_LLM_ENV_KEY_BASE_URL:-}
+      HELIX_LLM_MAX_CONCURRENCY: ${HELIX_LLM_MAX_CONCURRENCY:-3}
     volumes:
       - sessions:/app/sessions
     restart: unless-stopped

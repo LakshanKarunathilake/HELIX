@@ -4,6 +4,9 @@ Nothing here runs unless ``HELIX_AUTH=1``. Tokens and cookies are never logged.
 """
 from __future__ import annotations
 
+import os
+from urllib.parse import urlsplit
+
 from fastapi import HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
@@ -15,6 +18,50 @@ from eltool.hosting import auth_enabled, hosted_mode
 COOKIE_NAME = "helix_session"
 # Exact paths an anonymous caller may use. Every other /api/ path needs a login.
 PUBLIC_PATHS = frozenset({"/api/info", "/api/auth/session"})
+# Methods that change nothing; every other method must come from HELIX itself.
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# Where the web app runs in local development, when HELIX_PUBLIC_URL is not set.
+DEV_PUBLIC_URL = "http://localhost:5173"
+CSRF_MSG = ("Request refused: its Origin does not match this HELIX server's public URL "
+            "(HELIX_PUBLIC_URL).")
+_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> tuple[str, str, int] | None:
+    """``(scheme, host, port)`` of an http(s) URL, or None if it has none."""
+    try:
+        parts = urlsplit(url.strip())
+        scheme, host, port = parts.scheme.lower(), parts.hostname, parts.port
+    except ValueError:
+        return None
+    if scheme not in _PORTS or not host or "@" in parts.netloc or "\\" in url:
+        return None
+    return scheme, host, port if port is not None else _PORTS[scheme]
+
+
+def _from_this_site(request: Request) -> bool:
+    """True when the Origin header (the Referer only if there is no Origin) is
+    HELIX's own public URL."""
+    public = os.environ.get("HELIX_PUBLIC_URL", "").strip()
+    if not public:
+        if hosted_mode():
+            return False
+        public = DEV_PUBLIC_URL
+    sent = request.headers.get("origin")
+    if sent is None:
+        sent = request.headers.get("referer", "")
+    expected = _origin(public)
+    return expected is not None and _origin(sent) == expected
+
+
+async def csrf_gate(request: Request, call_next):
+    """Middleware: with accounts on, or on a hosted server, a state-changing
+    request must come from HELIX's own origin. A local single-user install has no
+    login cookie to ride on and is also driven by scripts, so it is left open."""
+    if ((auth_enabled() or hosted_mode()) and request.method not in SAFE_METHODS
+            and not _from_this_site(request)):
+        return JSONResponse({"detail": CSRF_MSG}, status_code=403)
+    return await call_next(request)
 
 
 def set_login_cookie(response: Response, token: str) -> None:
