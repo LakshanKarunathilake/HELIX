@@ -323,24 +323,76 @@ def test_context_zip_owner_only(alice, bob, admin, login_as):
     assert _client(login_as, alice).post(f"/api/sessions/{name}/context", files=z).status_code == 200
 
 
-def test_zip_bomb_is_refused(alice, login_as):
-    """A small zip that would expand past the total-size limit is refused before
-    anything is written."""
-    c = _client(login_as, alice)
-    name = _own_session(c)
+def _bomb(members: int, each_mb: int) -> bytes:
+    """A highly compressible zip: ``members`` files of ``each_mb`` MB of zeros."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for i in range(6):
+        for i in range(members):
             with zf.open(f"d{i}.txt", "w", force_zip64=True) as f:
-                for _ in range(100):
-                    f.write(b"\0" * MB)             # 100 MB each, 600 MB in all
-    assert buf.tell() < 2 * MB
-    r = c.post(f"/api/sessions/{name}/context", files={"file": ("c.zip", buf.getvalue())})
-    assert r.status_code == 400
-    assert "too large" in r.json()["detail"]
+                for _ in range(each_mb):
+                    f.write(b"\0" * MB)
+    return buf.getvalue()
+
+
+def _nothing_left(name: str) -> None:
     assert not (session_dir(name) / "context").exists()
     assert [p for p in _pending() if p.endswith("_ctx.zip")] == []
     assert not [p for p in session_dir(name).iterdir() if p.name.startswith(".ctx-")]
+
+
+def test_zip_bomb_is_refused(alice, login_as):
+    """Under the 500 MB admin limit but over ten times the owner's upload cap
+    (100 MB with the default): refused before anything is written."""
+    c = _client(login_as, alice)
+    name = _own_session(c)
+    blob = _bomb(3, 50)                            # 150 MB uncompressed
+    assert len(blob) < 10 * MB                     # passes the 10 MB upload cap
+    r = c.post(f"/api/sessions/{name}/context", files={"file": ("c.zip", blob)})
+    assert r.status_code == 400
+    assert r.json()["detail"] == f"zip is too large when uncompressed (limit {100 * MB} bytes)"
+    _nothing_left(name)
+
+
+def test_zip_at_the_unpack_limit_passes_for_an_owner(alice, login_as):
+    c = _client(login_as, alice)
+    name = _own_session(c)
+    r = c.post(f"/api/sessions/{name}/context", files={"file": ("c.zip", _bomb(2, 50))})
+    assert r.status_code == 200, r.text            # exactly 100 MB
+
+
+def test_the_unpack_limit_follows_the_context_setting(alice, login_as, monkeypatch):
+    c = _client(login_as, alice)
+    name = _own_session(c)
+    monkeypatch.setenv("HELIX_SELF_MAX_CONTEXT_MB", "1")
+    r = c.post(f"/api/sessions/{name}/context", files={"file": ("c.zip", _bomb(1, 11))})
+    assert r.status_code == 400 and f"limit {10 * MB} bytes" in r.json()["detail"]
+    _nothing_left(name)
+
+
+def _many_members(n: int) -> bytes:
+    return _zip_bytes([(f"d{i}.txt", "x") for i in range(n)])
+
+
+def test_a_zip_with_too_many_members_is_refused(alice, login_as):
+    c = _client(login_as, alice)
+    name = _own_session(c)
+    ok = c.post(f"/api/sessions/{name}/context", files={"file": ("c.zip", _many_members(5000))})
+    assert ok.status_code == 200 and ok.json() == {"files": 5000}
+    r = c.post(f"/api/sessions/{name}/context", files={"file": ("c.zip", _many_members(5001))})
+    assert r.status_code == 400
+    assert r.json()["detail"] == "too many files in zip (limit 5000)"
+    assert len(list((session_dir(name) / "context").iterdir())) == 5000   # the old context stays
+
+
+def test_admin_keeps_the_zip_unpack_limits(admin, login_as):
+    """The same bomb and the same member count pass for an admin."""
+    c = _client(login_as, admin)
+    up = _post(c, CSV).json()
+    assert c.post("/api/sessions", json=_create_body(up, "adm-s")).status_code == 200
+    r = c.post("/api/sessions/adm-s/context", files={"file": ("c.zip", _bomb(3, 50))})
+    assert r.status_code == 200 and r.json() == {"files": 3}
+    r = c.post("/api/sessions/adm-s/context", files={"file": ("c.zip", _many_members(5001))})
+    assert r.status_code == 200 and r.json() == {"files": 5001}
 
 
 # ── admins are unchanged ─────────────────────────────────────────────────────

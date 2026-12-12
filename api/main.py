@@ -97,6 +97,10 @@ _TMP = Path("/tmp/eltool_uploads")
 _TMP.mkdir(exist_ok=True)
 
 MAX_CONTEXT_UPLOAD = 50 * 1024 * 1024
+# A non-admin's context zip may unpack to this many times its upload cap, and
+# hold this many files (admins: extract_context_zip's defaults).
+CONTEXT_UNPACK_FACTOR = 10
+SELF_CONTEXT_MAX_MEMBERS = 5000
 
 
 app.include_router(auth_routes.router)
@@ -683,9 +687,13 @@ async def upload_context(name: str, file: UploadFile = File(...),
     An admin may send up to 50 MB; a self-service owner up to their limit."""
     cfg = _load_cfg(name)
     limit, shown = MAX_CONTEXT_UPLOAD, "50"
+    unpack: dict[str, int] = {}          # admins: extract_context_zip's own limits
     if user is not None and user.role != "admin":
         mb = selfservice.settings().max_context_mb
         limit, shown = mb * 1024 * 1024, str(mb)
+        # Bound what a small zip can unpack to: ten times the upload cap.
+        unpack = {"max_total_bytes": CONTEXT_UNPACK_FACTOR * limit,
+                  "max_members": SELF_CONTEXT_MAX_MEMBERS}
     tmp = _TMP / f"{uuid.uuid4().hex}_ctx.zip"
     try:
         size = 0
@@ -701,7 +709,7 @@ async def upload_context(name: str, file: UploadFile = File(...),
         dest = session_dir(name) / "context"
 
         def _finish() -> int:
-            n = extract_context_zip(tmp, dest)
+            n = extract_context_zip(tmp, dest, **unpack)
             cfg.context_folder = str(dest)
             cfg.save(session_config_path(name))
             return n

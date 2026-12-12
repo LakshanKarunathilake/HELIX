@@ -118,3 +118,18 @@ def test_tested_major_versions_are_locked():
     # Later releases hide an included router's routes from app.routes, which the
     # tests that every write route is guarded walk.
     assert int(pins("requirements-api.lock")["fastapi"].split(".")[1]) <= 136
+
+
+def test_nginx_caps_the_request_body_where_it_proxies_the_api():
+    """The API reads uploads after Starlette has spooled them, so the size limit
+    that protects the disk is nginx's. It must sit on the server block that
+    proxies /api/ and be at least the admin context limit (50 MB)."""
+    conf = "\n".join(lines("docker/nginx.conf"))
+    server = re.search(r"server\s*\{(.*)\}\s*$", conf, re.S).group(1)
+    sizes = re.findall(r"^client_max_body_size\s+(\d+)([km]);", server, re.M)
+    assert len(sizes) == 1, "one client_max_body_size, at the server level"
+    n, unit = sizes[0]
+    assert int(n) * {"k": 1 / 1024, "m": 1}[unit] >= 50
+    assert re.search(r"location /api/ \{[^}]*proxy_pass http://api:8000;", server, re.S)
+    # the web image is what serves that file
+    assert "COPY docker/nginx.conf /etc/nginx/conf.d/default.conf" in lines("docker/Dockerfile.web")
