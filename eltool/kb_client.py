@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 import requests
 
+from . import limits
 from .config import KBConfig
 from .hosting import check_outbound_url
 from .outbound import ADMIN, OutboundPolicy
@@ -71,6 +72,54 @@ def _raise_on_redirect(resp) -> None:
         raise ValueError(f"KB redirected to {loc}; redirects are not followed")
 
 
+# Bytes read per step when a self-service reply is streamed.
+_CHUNK = 8192
+
+
+def _send(method, url: str, policy: OutboundPolicy, **kw):
+    """Send one KB request and return ``(response, json body)``.
+
+    Admin: exactly as before (the reply is read whole). Self-service: the call
+    takes one of the owner's slots and counts against their hour, and the reply
+    is streamed and dropped once it passes ``max_response_kb``.
+    """
+    if not policy.strict:
+        resp = method(url, **kw)
+        return resp, None
+    with limits.outbound_call(policy):
+        resp = method(url, stream=True, **kw)
+        try:
+            _raise_on_redirect(resp)
+            if resp.status_code == 404:
+                return resp, None
+            resp.raise_for_status()
+            return resp, _read_capped(resp, limits.max_response_bytes())
+        finally:
+            close = getattr(resp, "close", None)
+            if close is not None:
+                close()
+
+
+def _read_capped(resp, cap: int) -> Any:
+    """The JSON body of a streamed reply, read only up to ``cap`` bytes."""
+    try:
+        announced = int((resp.headers or {}).get("Content-Length") or 0)
+    except (TypeError, ValueError):
+        announced = 0
+    if announced > cap:
+        raise ValueError(limits.TOO_LARGE)
+    if not hasattr(resp, "iter_content"):
+        # Not a requests.Response (a test double standing in for requests):
+        # there is no stream to read. A real reply always takes the path below.
+        return resp.json()
+    buf = bytearray()
+    for chunk in resp.iter_content(chunk_size=_CHUNK):
+        buf += chunk
+        if len(buf) > cap:
+            raise ValueError(limits.TOO_LARGE)
+    return json.loads(bytes(buf))
+
+
 def fetch_entity(cfg: KBConfig, entity_id: str, timeout: float = 10.0,
                  policy: OutboundPolicy = ADMIN) -> dict | None:
     """Look an id up on the KB's /entity route, sending the KB's headers.
@@ -80,8 +129,8 @@ def fetch_entity(cfg: KBConfig, entity_id: str, timeout: float = 10.0,
     # The base is checked as configured: the id is escaped and cannot move the host.
     url = entity_url(check_outbound_url(cfg.endpoint_url, strict=policy.strict), entity_id)
     url = check_outbound_url(url, strict=policy.strict)
-    resp = requests.get(
-        url,
+    resp, body = _send(
+        requests.get, url, policy,
         headers=json.loads(cfg.headers or "{}"),
         timeout=timeout,
         allow_redirects=False,
@@ -90,7 +139,7 @@ def fetch_entity(cfg: KBConfig, entity_id: str, timeout: float = 10.0,
     if resp.status_code == 404:
         return None
     resp.raise_for_status()
-    return resp.json()
+    return body if policy.strict else resp.json()
 
 
 class KBClient:
@@ -111,16 +160,20 @@ class KBClient:
 
         url = check_outbound_url(self.cfg.endpoint_url, strict=self.policy.strict)
         if self.cfg.method == "POST":
-            resp = requests.post(
+            resp, data = _send(
+                requests.post,
                 url,
+                self.policy,
                 json=payload,
                 headers=self._headers(),
                 timeout=self.timeout,
                 allow_redirects=False,
             )
         else:
-            resp = requests.get(
+            resp, data = _send(
+                requests.get,
                 url,
+                self.policy,
                 params=payload,
                 headers=self._headers(),
                 timeout=self.timeout,
@@ -128,7 +181,8 @@ class KBClient:
             )
         _raise_on_redirect(resp)
         resp.raise_for_status()
-        data = resp.json()
+        if not self.policy.strict:
+            data = resp.json()
 
         candidates_raw = _dotted_get(data, self.cfg.response_path)
         if not isinstance(candidates_raw, list):

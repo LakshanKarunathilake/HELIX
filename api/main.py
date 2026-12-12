@@ -1320,6 +1320,8 @@ def lookup_entity(name: str, kb_name: str, entity_id: str, user=Depends(session_
 
     try:
         ent = fetch_entity(kb, eid, **_strict_kw(policy_for(name)))
+    except limits.LimitExceeded as exc:
+        raise HTTPException(429, str(exc))
     except UnsafeURLError as exc:
         raise HTTPException(400, str(exc))
     except requests.RequestException as exc:
@@ -1398,6 +1400,8 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
                     d_cfg = KBConfig(**{**kb_cfg.model_dump(),
                                         "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/dense")})
                     dense_cands = KBClient(d_cfg, **pkw).query(label)
+                except limits.LimitExceeded as e:
+                    raise HTTPException(429, str(e))      # no per-row error channel
                 except Exception as e:
                     logger.warning("Dense search failed KB '%s' row %d: %s", kb_cfg.name, idx, e)
             if kb_cfg.enable_lexical:
@@ -1405,6 +1409,8 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
                     l_cfg = KBConfig(**{**kb_cfg.model_dump(),
                                         "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/lexical")})
                     lexical_cands = KBClient(l_cfg, **pkw).query(label)
+                except limits.LimitExceeded as e:
+                    raise HTTPException(429, str(e))
                 except Exception as e:
                     logger.warning("Lexical search failed KB '%s' row %d: %s", kb_cfg.name, idx, e)
 
@@ -1454,13 +1460,15 @@ def _get_reranker(model: str, top_n: int, prompt: str | None, api_key: str | Non
         except UnsafeURLError as e:
             raise LLMRerankError(f"llm_base_url: {e}") from e
     allow_server_key = not policy.strict     # self-service: the session's own key only
+    # the policy is in the key: a self-service reranker counts its calls against
+    # its own owner, and is never an admin one
     key = (provider, base_url or "", model, top_n, prompt or "", api_key or "", cache_only,
-           allow_server_key)
+           allow_server_key, policy)
     if key not in _RERANKERS:
         _RERANKERS[key] = LLMReranker(
             model=model, top_n=top_n, system_prompt=prompt, api_key=api_key or None,
             provider=provider, base_url=base_url or None, cache_only=cache_only,
-            allow_server_key=allow_server_key,
+            allow_server_key=allow_server_key, policy=policy,
         )
     return _RERANKERS[key]
 
@@ -1614,7 +1622,7 @@ def graph_candidates(name: str, req: GraphCandidateRequest, user=Depends(session
         gc = resolve_graph_client(cfg, _GRAPH_POOL, **_strict_kw(policy_for(name)))
         result = gc.candidate_graph(req.ids, req.neighbor_limit)
         return {**result.to_dict(), "enabled": True}
-    except GraphError as e:
+    except (GraphError, limits.LimitExceeded) as e:
         logger.warning("Graph candidate query failed: %s", e)
         return {"nodes": [], "edges": [], "enabled": True, "error": str(e)}
 
@@ -1633,7 +1641,7 @@ def graph_document(name: str, req: GraphDocumentRequest, user=Depends(session_ac
         gc = resolve_graph_client(cfg, _GRAPH_POOL, **_strict_kw(policy_for(name)))
         result = gc.document_graph(req.cuis)
         return {**result.to_dict(), "enabled": True}
-    except GraphError as e:
+    except (GraphError, limits.LimitExceeded) as e:
         logger.warning("Graph document query failed: %s", e)
         return {"nodes": [], "edges": [], "enabled": True, "error": str(e)}
 
@@ -1644,19 +1652,26 @@ class GraphOptimizeRequest(BaseModel):
 
 
 def _retrieve_fused(kb_cfg: KBConfig, label: str, policy: OutboundPolicy = ADMIN):
-    """Dense + lexical candidates for a label, fused (mirrors get_candidates)."""
+    """Dense + lexical candidates for a label, fused (mirrors get_candidates).
+
+    A self-service call limit is raised (``LimitExceeded``), not swallowed:
+    the callers have no per-mention error channel and answer 429."""
     pkw = _strict_kw(policy)
     dense, lexical = [], []
     if kb_cfg.enable_dense:
         try:
             dcfg = KBConfig(**{**kb_cfg.model_dump(), "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/dense")})
             dense = KBClient(dcfg, **pkw).query(label)
+        except limits.LimitExceeded:
+            raise
         except Exception as e:
             logger.warning("optimize: dense failed for %r: %s", label, e)
     if kb_cfg.enable_lexical:
         try:
             lcfg = KBConfig(**{**kb_cfg.model_dump(), "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/lexical")})
             lexical = KBClient(lcfg, **pkw).query(label)
+        except limits.LimitExceeded:
+            raise
         except Exception as e:
             if "503" not in str(e):
                 logger.warning("optimize: lexical failed for %r: %s", label, e)
@@ -1683,13 +1698,26 @@ def _saved_pins(out_df, idxs, kb: str) -> tuple[dict[int, str], set[int]]:
     return fixed, saved
 
 
+def _limit_as_429(fn):
+    """Run a route body; a self-service call limit hit anywhere in it is 429."""
+    try:
+        return fn()
+    except limits.LimitExceeded as e:
+        raise HTTPException(429, str(e))
+
+
 @app.post("/api/sessions/{name}/graph/optimize")
 def graph_optimize(name: str, req: GraphOptimizeRequest, user=Depends(annotator_access)):
     """Auto-match: break retrieval ties across the document with the graph.
 
     Saved annotations are kept: they anchor the graph but are never returned,
     so the client cannot write a graph pick over an annotator's correction.
+    A self-service call limit is 429 (no per-mention error channel).
     """
+    return _limit_as_429(lambda: _graph_optimize(name, req, user))
+
+
+def _graph_optimize(name: str, req: GraphOptimizeRequest, user):
     cfg = _load_cfg(name)
     if not cfg.enable_graph:
         return {"selections": {}, "enabled": False}
@@ -1746,8 +1774,13 @@ def graph_optimize_all(name: str, skip_annotated: bool = True,
     """
     Bulk graph match — run the connection-maximising optimiser over EVERY document
     in the session and write all results in one atomic pass. Already-annotated
-    mentions are pinned (kept) when skip_annotated is true.
+    mentions are pinned (kept) when skip_annotated is true. A self-service call
+    limit is 429, and then nothing is written.
     """
+    return _limit_as_429(lambda: _graph_optimize_all(name, skip_annotated, user))
+
+
+def _graph_optimize_all(name: str, skip_annotated: bool, user):
     cfg = _load_cfg(name)
     if not cfg.enable_graph:
         return {"enabled": False, "error": "Graph is not enabled for this session."}

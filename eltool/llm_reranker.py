@@ -25,9 +25,15 @@ import json
 import logging
 import os
 import threading
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
+
+import httpx  # an openai and anthropic dependency
+
+from eltool import limits
+from eltool.outbound import ADMIN, OutboundPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +70,122 @@ DEFAULT_SYSTEM_PROMPT = (
 
 class LLMRerankError(RuntimeError):
     """Raised when re-ranking cannot be completed; callers fall back to retrieval top-1."""
+
+
+# ── reply size cap (self-service sessions) ───────────────────────────────────
+
+class ReplyRefused(Exception):
+    """A self-service LLM reply was not read; the message is for the user."""
+
+
+class ResponseTooLarge(ReplyRefused):
+    def __init__(self, message: str = limits.TOO_LARGE):
+        super().__init__(message)
+
+
+def _base_transport() -> httpx.BaseTransport:
+    """The real network transport under the size cap; tests replace it."""
+    return httpx.HTTPTransport()
+
+
+class _CappedStream(httpx.SyncByteStream):
+    """Yields a reply's body, unpacked if compressed, and stops past ``cap`` bytes."""
+
+    def __init__(self, inner, cap: int, compressed: bool):
+        self._inner = inner
+        self._cap = cap
+        self._compressed = compressed
+
+    def __iter__(self) -> Iterator[bytes]:
+        total = 0
+        d = zlib.decompressobj(32 + zlib.MAX_WBITS) if self._compressed else None
+        for chunk in self._inner:
+            if d is None:
+                total += len(chunk)
+                if total > self._cap:
+                    raise ResponseTooLarge()
+                yield chunk
+                continue
+            data = chunk
+            while data:
+                # never unpack more than one byte past the cap at a time
+                try:
+                    out = d.decompress(data, self._cap - total + 1)
+                except zlib.error as e:
+                    raise ReplyRefused(
+                        f"The reply from your server could not be read: {e}") from e
+                total += len(out)
+                if total > self._cap:
+                    raise ResponseTooLarge()
+                if out:
+                    yield out
+                data = d.unconsumed_tail
+        if d is not None:
+            tail = d.flush()
+            total += len(tail)
+            if total > self._cap:
+                raise ResponseTooLarge()
+            if tail:
+                yield tail
+
+    def close(self) -> None:
+        close = getattr(self._inner, "close", None)
+        if close is not None:
+            close()
+
+
+class _CappedTransport(httpx.BaseTransport):
+    """Wraps a transport so a reply is read only up to ``cap`` bytes.
+
+    ``cap`` is a number or a callable giving one (read per request, so a
+    changed setting applies to cached clients). The request asks for an
+    uncompressed reply; a gzip or deflate one is unpacked here, within the
+    cap, so a small compressed reply cannot unpack into a huge one. Any other
+    encoding is refused.
+    """
+
+    def __init__(self, inner: httpx.BaseTransport, cap):
+        self._inner = inner
+        self._cap = cap
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        cap = self._cap() if callable(self._cap) else int(self._cap)
+        request.headers["Accept-Encoding"] = "identity"
+        resp = self._inner.handle_request(request)
+        enc = resp.headers.get("content-encoding", "").strip().lower()
+        if enc not in ("", "identity", "gzip", "x-gzip", "deflate"):
+            resp.close()
+            raise ReplyRefused(
+                f"The reply from your server used an encoding HELIX does not read ({enc}).")
+        compressed = enc not in ("", "identity")
+        try:
+            announced = int(resp.headers.get("content-length") or 0)
+        except ValueError:
+            announced = 0
+        if not compressed and announced > cap:
+            resp.close()
+            raise ResponseTooLarge()
+        headers = [(k, v) for k, v in resp.headers.multi_items()
+                   if not (compressed and k.lower() in ("content-encoding", "content-length"))]
+        return httpx.Response(
+            resp.status_code, headers=headers,
+            stream=_CappedStream(resp.stream, cap, compressed),
+            extensions=resp.extensions, request=request,
+        )
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+def _refusal(exc: BaseException) -> ReplyRefused | None:
+    """The ReplyRefused behind ``exc`` (an SDK may wrap it), if any."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, ReplyRefused):
+            return exc
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return None
 
 
 @dataclass
@@ -138,8 +260,10 @@ class LLMReranker:
         cache_only: bool = False,
         max_retries: int = 0,     # a request being served must not retry; scripts may
         allow_server_key: bool = True,   # False for self-service sessions: own key only
+        policy: OutboundPolicy = ADMIN,  # strict: calls count against the owner's limits
     ):
         self.allow_server_key = allow_server_key
+        self.policy = policy
         self.provider = (provider or "anthropic").lower()
         self.model = model or DEFAULT_MODEL
         self.top_n = top_n or DEFAULT_TOP_N
@@ -223,13 +347,12 @@ class LLMReranker:
                 from openai import OpenAI
             except ImportError as e:  # pragma: no cover
                 raise LLMRerankError("openai SDK is not installed (pip install openai).") from e
-            import httpx  # an openai dependency
             kwargs: dict[str, Any] = {
                 "api_key": self._api_key, "timeout": self.timeout, "max_retries": self.max_retries,
                 "base_url": self.base_url,           # e.g. Gemini's OpenAI-compat endpoint
                 # Never follow a redirect: it would take the key (and the
                 # request) to a host the outbound URL guard never checked.
-                "http_client": httpx.Client(follow_redirects=False, timeout=self.timeout),
+                "http_client": self._http_client(),
             }
             self._client = OpenAI(**kwargs)
         else:
@@ -237,9 +360,21 @@ class LLMReranker:
                 import anthropic
             except ImportError as e:  # pragma: no cover
                 raise LLMRerankError("anthropic SDK is not installed.") from e
-            self._client = anthropic.Anthropic(api_key=self._api_key, timeout=self.timeout,
-                                               max_retries=self.max_retries)
+            kwargs = dict(api_key=self._api_key, timeout=self.timeout,
+                          max_retries=self.max_retries)
+            if self.policy.strict:
+                kwargs["http_client"] = self._http_client()
+            self._client = anthropic.Anthropic(**kwargs)
         return self._client
+
+    def _http_client(self):
+        """No redirects; for a self-service session, replies capped in size."""
+        if not self.policy.strict:
+            return httpx.Client(follow_redirects=False, timeout=self.timeout)
+        return httpx.Client(
+            follow_redirects=False, timeout=self.timeout,
+            transport=_CappedTransport(_base_transport(), limits.max_response_bytes),
+        )
 
     # shared schema + prompt + result assembly across providers -----------------
     def _json_schema(self, ids: list[str]) -> dict[str, Any]:
@@ -289,16 +424,30 @@ class LLMReranker:
 
     def _request(self, user_text: str, schema: dict[str, Any],
                  tool_name: str = "select_entity") -> dict[str, Any]:
-        """Single provider-dispatching request path; returns the tool-call arguments."""
-        slots = _LLM_SLOTS
-        if not slots.acquire(timeout=LLM_QUEUE_SECONDS):
-            raise LLMRerankError("The model is busy with other requests — try again shortly.")
+        """Single provider-dispatching request path; returns the tool-call arguments.
+
+        Only a cache miss gets here. For a self-service session the request
+        takes one of the owner's slots and counts against their hour; a limit
+        or an oversized reply becomes an ``LLMRerankError`` with the user's
+        message, so callers degrade as for any other re-rank failure."""
         try:
-            if self.provider == "openai":
-                return self._request_openai(user_text, schema, tool_name)
-            return self._request_anthropic(user_text, schema, tool_name)
-        finally:
-            slots.release()
+            with limits.outbound_call(self.policy):
+                slots = _LLM_SLOTS
+                if not slots.acquire(timeout=LLM_QUEUE_SECONDS):
+                    raise LLMRerankError("The model is busy with other requests — try again shortly.")
+                try:
+                    if self.provider == "openai":
+                        return self._request_openai(user_text, schema, tool_name)
+                    return self._request_anthropic(user_text, schema, tool_name)
+                finally:
+                    slots.release()
+        except limits.LimitExceeded as e:
+            raise LLMRerankError(str(e)) from e
+        except LLMRerankError as e:
+            refused = _refusal(e)
+            if refused is not None:
+                raise LLMRerankError(str(refused)) from e
+            raise
 
     def _request_anthropic(self, user_text, schema, tool_name) -> dict[str, Any]:
         client = self._client_lazy()

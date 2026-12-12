@@ -13,9 +13,10 @@ from eltool.outbound import ADMIN, OutboundPolicy
 
 
 class GraphClientPool:
-    """LRU pool keyed on the full connection (uri, credentials, schema) and on
-    whether the strict self-service rules apply, so a strict client is never
-    shared with an admin one."""
+    """LRU pool keyed on the full connection (uri, credentials, schema), on
+    whether the strict self-service rules apply and on the owner, so a strict
+    client is never shared with an admin one, nor counted against another
+    owner's call limits."""
 
     def __init__(self, max_size: int = 32):
         self.max_size = max_size
@@ -23,7 +24,7 @@ class GraphClientPool:
         self._lock = threading.Lock()
 
     def get(self, conn: GraphConnection, policy: OutboundPolicy = ADMIN) -> Neo4jGraphClient:
-        key = f"strict={policy.strict}:{conn.model_dump_json()}"
+        key = f"strict={policy.strict}:owner={policy.owner_id}:{conn.model_dump_json()}"
         evicted: list[Neo4jGraphClient] = []
         with self._lock:
             client = self._clients.get(key)

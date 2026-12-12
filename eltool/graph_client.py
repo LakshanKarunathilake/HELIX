@@ -32,7 +32,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from eltool import limits
 from eltool.hosting import UnsafeURLError, check_neo4j_uri
+from eltool.outbound import OutboundPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -225,9 +227,12 @@ class Neo4jGraphClient:
         *,
         _use_settings: bool = True,
         strict: bool = False,
+        owner_id: int | None = None,
     ):
-        # strict: a self-service session's graph (encrypted, public address only)
+        # strict: a self-service session's graph (encrypted, public address
+        # only), whose queries count against owner_id's call limits
         self.strict = strict
+        self.owner_id = owner_id
         if _use_settings:
             settings = load_neo4j_settings()
             self.uri = uri or settings["uri"]
@@ -259,8 +264,10 @@ class Neo4jGraphClient:
             rel_prop=conn.rel_prop, name_prop=conn.name_prop,
             rel_include=list(conn.rel_include), rel_exclude=list(conn.rel_exclude),
         )
+        strict = bool(policy and policy.strict)
         return cls(conn.uri, conn.user, conn.password, conn.database, schema,
-                   _use_settings=False, strict=bool(policy and policy.strict))
+                   _use_settings=False, strict=strict,
+                   owner_id=policy.owner_id if strict else None)
 
     def ping(self) -> int:
         """Count nodes with the configured label; proves connectivity + schema."""
@@ -292,16 +299,21 @@ class Neo4jGraphClient:
         return self._driver
 
     def _run(self, cypher: str, **params) -> list[dict[str, Any]]:
-        driver = self._driver_lazy()
-        try:
-            from neo4j import Query
-            query = Query(cypher, timeout=QUERY_TIMEOUT_SECONDS)
-            with driver.session(database=self.database) as sess:
-                return [r.data() for r in sess.run(query, **params)]
-        except GraphError:
-            raise
-        except Exception as e:
-            raise GraphError(f"Cypher query failed: {e}") from e
+        # A self-service graph: each query (with the connect it may need) takes
+        # one of the owner's slots and counts against their hour. Admin: no-op.
+        # LimitExceeded is raised as is, never as a GraphError.
+        policy = OutboundPolicy(getattr(self, "strict", False), getattr(self, "owner_id", None))
+        with limits.outbound_call(policy):
+            driver = self._driver_lazy()
+            try:
+                from neo4j import Query
+                query = Query(cypher, timeout=QUERY_TIMEOUT_SECONDS)
+                with driver.session(database=self.database) as sess:
+                    return [r.data() for r in sess.run(query, **params)]
+            except GraphError:
+                raise
+            except Exception as e:
+                raise GraphError(f"Cypher query failed: {e}") from e
 
     def close(self) -> None:
         self._closed = True
