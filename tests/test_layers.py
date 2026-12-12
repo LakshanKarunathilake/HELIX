@@ -120,9 +120,12 @@ def test_non_member_gets_404_on_every_flow_endpoint(world, as_user, method, path
 
 def test_session_list_is_filtered_to_memberships(world, as_user):
     _make_session(world["root"], "s2")
-    assert as_user(world["alice"]).get("/api/sessions").json() == {"sessions": ["s1"]}
-    assert as_user(world["eve"]).get("/api/sessions").json() == {"sessions": []}
-    assert as_user(world["admin"]).get("/api/sessions").json() == {"sessions": ["s1", "s2"]}
+    assert as_user(world["alice"]).get("/api/sessions").json() == {
+        "sessions": ["s1"], "owned": [], "quota": {"used": 0, "max": 3}}
+    assert as_user(world["eve"]).get("/api/sessions").json() == {
+        "sessions": [], "owned": [], "quota": {"used": 0, "max": 3}}
+    assert as_user(world["admin"]).get("/api/sessions").json() == {
+        "sessions": ["s1", "s2"], "owned": [], "quota": None, "owners": {}}
 
 
 ADMIN_ROUTES = [

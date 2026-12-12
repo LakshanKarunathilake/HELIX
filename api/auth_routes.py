@@ -92,7 +92,8 @@ class MembershipsRequest(BaseModel):
 
 def _user_json(user: userdb.User) -> dict:
     return {"id": user.id, "email": user.email, "name": user.name, "role": user.role,
-            "active": user.active, "session_names": userdb.sessions_for(user.id)}
+            "active": user.active, "session_names": userdb.sessions_for(user.id),
+            "owned_sessions": userdb.count_owned(user.id)}
 
 
 @router.get("/api/admin/signup",

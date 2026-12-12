@@ -7,6 +7,7 @@ default.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 
 
@@ -52,3 +53,29 @@ def settings() -> SelfServiceSettings:
             p.strip() for p in os.environ.get("HELIX_SIGNUP_SESSIONS", "").split(",")
             if p.strip()),
     )
+
+
+# ── session names ───────────────────────────────────────────────────────────
+
+MAX_SLUG = 40
+_NOT_SLUG = re.compile(r"[^a-z0-9_-]")
+_PREFIX = re.compile(r"^u\d+-")
+
+
+def session_name_for(owner_id: int, display: str) -> str:
+    """The stored name ``u<owner id>-<slug>`` for what the owner typed.
+
+    The slug is lower-case, every character outside ``[a-z0-9_-]`` (dots, slashes,
+    spaces, non-ASCII) becomes ``-``, the ends are trimmed of ``-``/``_`` and it is
+    cut to ``MAX_SLUG`` characters. The result therefore never holds ``/`` or ``..``
+    and never ends up empty: that raises ``ValueError``.
+    """
+    slug = _NOT_SLUG.sub("-", (display or "").lower()).strip("-_")[:MAX_SLUG].strip("-_")
+    if not slug:
+        raise ValueError("Enter a session name")
+    return f"u{int(owner_id)}-{slug}"
+
+
+def display_name(name: str) -> str:
+    """``name`` without its leading ``u<digits>-`` (the owner's view of the name)."""
+    return _PREFIX.sub("", name, count=1)

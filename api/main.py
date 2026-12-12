@@ -253,7 +253,27 @@ def get_sessions(request: Request):
     if user is not None and user.role != "admin":
         mine = set(userdb.sessions_for(user.id))
         names = [n for n in names if n in mine]
-    return {"sessions": names}
+    body: dict[str, Any] = {"sessions": names}
+    if user is not None:  # auth off has no accounts: the reply stays as it was
+        body["owned"] = [n for n in userdb.owned_sessions(user.id) if n in names]
+        if user.role == "admin":
+            emails: dict[int, str] = {}
+            owners: dict[str, str] = {}
+            for n in names:
+                oid = userdb.owner_of(n)
+                if oid is None:
+                    continue
+                if oid not in emails:
+                    owner = userdb.get_user(oid)
+                    emails[oid] = owner.email if owner else ""
+                if emails[oid]:
+                    owners[n] = emails[oid]
+            body["quota"] = None
+            body["owners"] = owners
+        else:
+            body["quota"] = {"used": userdb.count_owned(user.id),
+                             "max": selfservice.settings().max_sessions}
+    return body
 
 
 @app.post("/api/sessions/parse-file", dependencies=[Depends(require_admin)])
