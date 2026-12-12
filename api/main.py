@@ -652,15 +652,34 @@ def _create_self_service(req: CreateSessionRequest, user: userdb.User) -> dict:
     if userdb.get_user(user.id) is None:
         raise HTTPException(403, "Your account was not found")
     was_member = userdb.is_member(name, user.id)
-    if not userdb.claim_session_slot(name, user.id, limit):
+    sess_path = session_dir(name)
+    dest = input_copy_path(name, filename)
+    made_dir = moved = False
+    # The slot (the owner row) and the folder come into being together, under the
+    # write lock: a DELETE takes the same lock, so it never meets an owner row
+    # whose folder is not there yet (it would treat that as a stranded slot, free
+    # it, and leave this create to finish an ownerless session). Both steps are
+    # quick; the slow host check below runs outside the lock.
+    with _WRITE_LOCK:
+        claimed = userdb.claim_session_slot(name, user.id, limit)
+        if claimed:
+            try:
+                sess_path.mkdir(parents=True)
+                made_dir = True
+            except Exception as e:
+                logger.warning("Creating the folder of session %s failed (%s)",
+                               name, type(e).__name__)
+    if not claimed:
         if userdb.owner_of(name) is not None:
             raise taken
         raise HTTPException(409, f"You already have {userdb.count_owned(user.id)} of {limit} "
                             "sessions. Delete one to create another.")
+    if not made_dir:
+        _undo_self_service_create(name, user.id, src, dest, sess_path,
+                                  moved=False, made_dir=False, was_member=was_member)
+        raise HTTPException(400, "Could not create the session")
 
-    sess_path = session_dir(name)
-    dest = input_copy_path(name, filename)
-    made_dir = moved = False
+    deleted = False
     try:
         try:
             kbs = [KBConfig(**k) for k in body.pop("kbs")]
@@ -673,17 +692,22 @@ def _create_self_service(req: CreateSessionRequest, user: userdb.User) -> dict:
             selfservice.check_self_service_config(cfg)
         except ValueError as e:
             raise HTTPException(400, str(e))
-        sess_path.mkdir(parents=True)
-        made_dir = True
-        shutil.move(str(src), str(dest))
-        moved = True
-        cfg.save(session_config_path(name))
-        df, _ = load_input(dest, cfg.delimiter)
+        # One write section. The owner may have deleted the session while the
+        # host check ran: then there is nothing of ours left to write or undo.
         with _WRITE_LOCK:
+            if userdb.owner_of(name) != user.id or not sess_path.is_dir():
+                deleted = userdb.owner_of(name) is None
+                raise HTTPException(409, "This session was deleted while it was being "
+                                    "created. Create it again.")
+            shutil.move(str(src), str(dest))
+            moved = True
+            cfg.save(session_config_path(name))
+            df, _ = load_input(dest, cfg.delimiter)
             init_output(_out(name, user), df, [k.name for k in kbs], cfg.annotator)
     except BaseException as e:
-        _undo_self_service_create(name, user.id, src, dest, sess_path,
-                                  moved=moved, made_dir=made_dir, was_member=was_member)
+        if not deleted:
+            _undo_self_service_create(name, user.id, src, dest, sess_path,
+                                      moved=moved, made_dir=made_dir, was_member=was_member)
         if isinstance(e, HTTPException) or not isinstance(e, Exception):
             raise
         # Never echo str(e): it may hold the body (secrets).
