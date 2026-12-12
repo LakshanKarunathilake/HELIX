@@ -42,8 +42,8 @@ from eltool.provenance import classify_method
 from eltool.review import review_payload
 from eltool.hosting import auth_enabled, check_neo4j_uri, check_outbound_url, cors_origins, hosted_mode
 from eltool import decisions, invites, selfservice, userdb
-from eltool.auth import (annotator_access, auth_gate, csrf_gate, current_user, require_admin,
-                         session_access)
+from eltool.auth import (annotator_access, auth_gate, creator_access, csrf_gate, current_user,
+                         require_admin, session_access)
 from api import auth_routes, review_routes
 from eltool.context_upload import ContextUploadError, extract_context_zip
 from eltool.graph_client import GraphError, Neo4jGraphClient, load_neo4j_settings
@@ -284,7 +284,16 @@ def get_sessions(request: Request):
     return body
 
 
-@app.post("/api/sessions/parse-file", dependencies=[Depends(require_admin)])
+def _may_create(request: Request) -> userdb.User | None:
+    """Dependency for creating a session: ``creator_access`` (admins and
+    annotators) when HELIX_OPEN_SIGNUP is on; otherwise admins only, with the
+    same 403 as before the setting existed."""
+    if selfservice.settings().open_signup:
+        return creator_access(request)
+    return require_admin(request)
+
+
+@app.post("/api/sessions/parse-file", dependencies=[Depends(_may_create)])
 async def parse_file(file: UploadFile = File(...)):
     """Upload a CSV/TSV, return columns + preview. File stored in /tmp."""
     content = await file.read()
@@ -339,11 +348,8 @@ class CreateSessionRequest(BaseModel):
     review_spotcheck_rate: float = 0.1
 
 
-@app.post("/api/sessions")
-def create_session(req: CreateSessionRequest, admin=Depends(require_admin)):
-    # Everything is validated before the first side effect (mkdir / move).
-    if not SLUG_RE.fullmatch(req.session_name):
-        raise HTTPException(400, "session_name must contain only letters, digits, '-' or '_'.")
+def _upload_source(req: CreateSessionRequest) -> tuple[Path, str]:
+    """(the uploaded file, the safe original file name), or 400."""
     # tmp_path must be a file parse-file wrote: a direct child of the upload dir.
     try:
         src = Path(req.tmp_path).resolve()
@@ -355,6 +361,17 @@ def create_session(req: CreateSessionRequest, admin=Depends(require_admin)):
     filename = _safe_filename(req.original_filename)
     if filename in ("", ".", ".."):
         raise HTTPException(400, "Invalid original file name.")
+    return src, filename
+
+
+@app.post("/api/sessions")
+def create_session(req: CreateSessionRequest, admin=Depends(_may_create)):
+    if admin is not None and admin.role != "admin":
+        return _create_self_service(req, admin)
+    # Everything is validated before the first side effect (mkdir / move).
+    if not SLUG_RE.fullmatch(req.session_name):
+        raise HTTPException(400, "session_name must contain only letters, digits, '-' or '_'.")
+    src, filename = _upload_source(req)
     sess_path = session_dir(req.session_name)
     if hosted_mode() and sess_path.exists():
         raise HTTPException(409, f"A session named '{req.session_name}' already exists.")
@@ -419,6 +436,78 @@ def create_session(req: CreateSessionRequest, admin=Depends(require_admin)):
     with _WRITE_LOCK:
         init_output(_out(req.session_name, admin), df, [k.name for k in kbs], cfg.annotator)
     return {"session_name": req.session_name}
+
+
+def _create_self_service(req: CreateSessionRequest, user: userdb.User) -> dict:
+    """A non-admin's own session (HELIX_OPEN_SIGNUP on; ``_may_create`` checked it).
+
+    The typed name becomes ``u<id>-<slug>``, the body is clamped to the field
+    allow-list and the outbound rules are strict. The owner's slot is claimed
+    atomically before anything is written, so two simultaneous requests cannot
+    both take the last one; any failure after the claim undoes it.
+    """
+    limit = selfservice.settings().max_sessions
+    try:
+        name = selfservice.session_name_for(user.id, req.session_name)
+        body = selfservice.clamp_for_self_service(req.model_dump(), owner_name=user.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    src, filename = _upload_source(req)
+    shown = selfservice.display_name(name)
+    taken = HTTPException(409, f"You already have a session named '{shown}'.")
+    if userdb.owner_of(name) is not None or session_dir(name).exists():
+        raise taken
+    if userdb.get_user(user.id) is None:
+        raise HTTPException(403, "Your account was not found")
+    was_member = userdb.is_member(name, user.id)
+    if not userdb.claim_session_slot(name, user.id, limit):
+        if userdb.owner_of(name) is not None:
+            raise taken
+        raise HTTPException(409, f"You already have {userdb.count_owned(user.id)} of {limit} "
+                            "sessions. Delete one to create another.")
+
+    sess_path = session_dir(name)
+    dest = input_copy_path(name, filename)
+    made_dir = moved = False
+    try:
+        try:
+            kbs = [KBConfig(**k) for k in body.pop("kbs")]
+            # the session's own uploaded context, never a folder from the body
+            body["context_folder"] = str(sess_path / "context")
+            cfg = SessionConfig(**body, kbs=kbs, session_name=name, input_path=str(dest))
+        except ValidationError as e:
+            raise HTTPException(400, _safe_validation_error(e))
+        try:
+            selfservice.check_self_service_config(cfg)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        sess_path.mkdir(parents=True)
+        made_dir = True
+        shutil.move(str(src), str(dest))
+        moved = True
+        cfg.save(session_config_path(name))
+        df, _ = load_input(dest, cfg.delimiter)
+        with _WRITE_LOCK:
+            init_output(_out(name, user), df, [k.name for k in kbs], cfg.annotator)
+    except BaseException as e:
+        # Undo the claim: the folder, the moved upload (back where parse-file
+        # left it, so it can be used again), the membership and the owner row.
+        if moved:
+            try:
+                shutil.move(str(dest), str(src))
+            except OSError:
+                logger.warning("Could not return the upload of failed session %s", name)
+        if made_dir:
+            shutil.rmtree(sess_path, ignore_errors=True)
+        if not was_member:
+            userdb.remove_member(name, user.id)
+        userdb.delete_owner(name)
+        if isinstance(e, HTTPException) or not isinstance(e, Exception):
+            raise
+        # Never echo str(e): it may hold the body (secrets).
+        logger.warning("Creating session %s failed (%s)", name, type(e).__name__)
+        raise HTTPException(400, f"Could not create the session ({type(e).__name__})") from None
+    return {"session_name": name}
 
 
 @app.get("/api/sessions/{name}")

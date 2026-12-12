@@ -10,6 +10,12 @@ import copy
 import os
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from eltool.hosting import UnsafeURLError, check_neo4j_uri, check_outbound_url
+
+if TYPE_CHECKING:
+    from eltool.config import SessionConfig
 
 
 @dataclass(frozen=True)
@@ -149,3 +155,36 @@ def clamp_for_self_service(body: dict, *, owner_name: str) -> dict:
     out.update(FORCED_VALUES)
     out["annotator"] = owner_name
     return out
+
+
+# ── save-time checks (§5.6) ─────────────────────────────────────────────────
+
+ADD_KEY = "Add your API key to turn on re-ranking"
+ADD_BASE_URL = "Add the Base URL of your OpenAI-compatible server"
+
+
+def check_self_service_config(cfg: "SessionConfig") -> None:
+    """Refuse a self-service session's config the strict outbound rules would block.
+
+    Run on the config as it will be stored (after any secrets are merged), so the
+    owner sees why at save time instead of an empty candidate list later: every
+    KB and LLM address must be public https and the graph an encrypted scheme to a
+    public address (``HELIX_URL_ALLOWLIST`` and hosted mode do not matter), LLM
+    re-ranking needs the session's own key, and the OpenAI-compatible provider
+    needs a Base URL. Raises ``ValueError`` with a message for the owner.
+    """
+    checks = [(f"kbs[{i}].endpoint_url", check_outbound_url, kb.endpoint_url)
+              for i, kb in enumerate(cfg.kbs)]
+    if cfg.graph is not None:
+        checks.append(("graph.uri", check_neo4j_uri, cfg.graph.uri))
+    if cfg.llm_base_url:
+        checks.append(("llm_base_url", check_outbound_url, cfg.llm_base_url))
+    for field, check, url in checks:
+        try:
+            check(url, strict=True)
+        except UnsafeURLError as e:
+            raise ValueError(f"{field}: {e}") from None
+    if cfg.enable_llm_rerank and not cfg.llm_api_key:
+        raise ValueError(ADD_KEY)
+    if cfg.llm_provider == "openai" and not cfg.llm_base_url:
+        raise ValueError(ADD_BASE_URL)
