@@ -15,6 +15,12 @@ Each generated session carries ``study_condition``, which switches on
 per-decision provenance logging (eltool/store.py) and stamps every row with
 its arm. Sessions without it are untouched.
 
+With ``--rotate`` every block gets one session per condition, and each annotator
+(slot A, B, C, one per condition) works the six blocks under a rotation of ABC-CBA, so
+every block is annotated once under every condition and each annotator meets each
+condition on one early and one late block. ``<prefix>_assignments.csv`` lists who does
+what; a session has one member.
+
 Usage:
     python eval/build_study_sessions.py --dry-run
     python eval/build_study_sessions.py
@@ -26,7 +32,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import glob
 import json
+import os
 import random
 import shutil
 from pathlib import Path
@@ -41,6 +49,30 @@ SOURCE_SESSION = ROOT / "sessions" / "medmentions-st21pv"
 def condition_order(conditions: list[str]) -> list[str]:
     """ABC...CBA: every arm gets one early and one late slot."""
     return list(conditions) + list(reversed(conditions))
+
+
+def rotation_plan(conditions: list[str], n_blocks: int, annotators: int) -> list[dict]:
+    """The condition each annotator slot meets on each block (a Latin square).
+
+    Slot ``a`` works block ``b`` under the condition ``a`` places after the one the
+    ABC..CBA order gives block ``b``. ``annotators`` must equal the number of
+    conditions: then every block is seen under every condition exactly once, and
+    each slot meets each condition equally often, early and late.
+    """
+    if annotators != len(conditions):
+        raise ValueError(f"a balanced rotation needs {len(conditions)} annotators "
+                         f"(one per condition), not {annotators}")
+    order = condition_order(conditions)
+    if n_blocks != len(order):
+        raise ValueError(f"a balanced rotation needs {len(order)} blocks, not {n_blocks}")
+    plan = []
+    for a in range(annotators):
+        label = chr(ord("A") + a)
+        for block, base in enumerate(order, start=1):
+            cond = conditions[(conditions.index(base) + a) % len(conditions)]
+            plan.append({"annotator": label, "position": block, "block": block,
+                         "condition": cond})
+    return plan
 
 
 # ABC-CBA: balanced across early and late slots.
@@ -83,15 +115,16 @@ UID_COL = "mention_uid"
 GOLD_FILE = ROOT / "eval" / "out" / "study_gold.csv"
 
 
-def write_gold(new: pd.DataFrame) -> None:
+def write_gold(new: pd.DataFrame, path: Path | None = None) -> None:
     """Merge this run's gold into GOLD_FILE (new rows win on mention_uid), so
     gold for sessions built by earlier runs (other prefixes, dev) is kept."""
-    GOLD_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if GOLD_FILE.exists():
-        old = pd.read_csv(GOLD_FILE, dtype=str, keep_default_na=False)
+    path = path or GOLD_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        old = pd.read_csv(path, dtype=str, keep_default_na=False)
         old = old[~old[UID_COL].isin(set(new[UID_COL]))]
         new = pd.concat([old, new], ignore_index=True).fillna("")
-    new.to_csv(GOLD_FILE, index=False)
+    new.to_csv(path, index=False)
 
 
 def split_gold(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -123,9 +156,12 @@ def study_session_config(
     condition: str,
     feedback: bool,
     llm: dict | None = None,
+    overrides: dict | None = None,
 ) -> dict:
     """session.json for one study block. ``llm`` (llm_model/llm_base_url/
-    llm_provider) applies to C4 only — the other arms never show the LLM."""
+    llm_provider) applies to C4 only — the other arms never show the LLM.
+    ``overrides`` (for a server): ``kb_url``, ``graph`` (a connection, used only by
+    arms with the graph on) and ``context_folder``."""
     cfg = dict(base_cfg)
     cfg.update(
         session_name=name,
@@ -144,10 +180,23 @@ def study_session_config(
         # as `_top1_id`. (The type-aware tie-break never fired here anyway:
         # it compares a TUI against the KB's group labels, which never match.)
         entity_type_col=None,
+        # Never inherited from the source session (a stale True made the November
+        # sessions show the answers), and the graph rule that helped in testing.
+        debug_show_gold=False,
+        gold_col=None,
+        graph_pin_threshold=0.90,
+        graph_switch_margin=0.02,
     )
     cfg.update(CONDITION_SETTINGS[condition])
     if cfg["enable_llm_rerank"] and llm:
         cfg.update({k: v for k, v in llm.items() if v is not None})
+    ov = overrides or {}
+    if ov.get("kb_url"):
+        cfg["kbs"] = [{**kb, "endpoint_url": ov["kb_url"]} for kb in cfg["kbs"]]
+    if "graph" in ov:
+        cfg["graph"] = ov["graph"] if cfg["enable_graph"] else None
+    if ov.get("context_folder"):
+        cfg["context_folder"] = ov["context_folder"]
     return cfg
 
 
@@ -227,6 +276,30 @@ def main(argv: list[str] | None = None) -> None:
                     help="also build a debug-gold session with the answers VISIBLE")
     ap.add_argument("--dev-size", type=int, default=0,
                     help="also build a dev-llm session of ~N mentions for the LLM bake-off")
+    ap.add_argument("--rotate", action="store_true",
+                    help="one session per block AND condition, with annotator slots A, B, C "
+                         "rotated over the conditions (needs as many annotators as conditions)")
+    ap.add_argument("--annotators", type=int, default=None,
+                    help="with --rotate: number of annotator slots (default: one per condition)")
+    ap.add_argument("--exclude-session", action="append", default=[], metavar="NAME",
+                    help="leave out the documents of this existing session (repeatable), e.g. "
+                         "one annotated while the gold answers were visible")
+    ap.add_argument("--root", default=None,
+                    help="folder holding sessions/ and eval/out/ (default: this repository)")
+    ap.add_argument("--out-dir", default=None,
+                    help="where the session folders are written (default: <root>/sessions)")
+    ap.add_argument("--kb-url", default=None,
+                    help="search server address for the sessions (e.g. http://kb-study:8765/query)")
+    ap.add_argument("--graph-uri", default=None,
+                    help="Neo4j address for the graph-assisted sessions")
+    ap.add_argument("--graph-user", default="neo4j")
+    ap.add_argument("--graph-database", default=None)
+    ap.add_argument("--graph-password-env", default="STUDY_GRAPH_PASSWORD",
+                    help="environment variable holding the Neo4j password (never a flag)")
+    ap.add_argument("--deploy-root", default=None,
+                    help="where the sessions folder will be as the server sees it "
+                         "(e.g. /app/sessions); input and context paths are written for it, "
+                         "and each session's context documents are copied into it")
     args = ap.parse_args(argv)
     conds = [c.strip().upper() for c in args.conditions.split(",") if c.strip()]
     unknown = [c for c in conds if c not in CONDITION_SETTINGS]
@@ -237,37 +310,97 @@ def main(argv: list[str] | None = None) -> None:
     order = condition_order(conds)
     if args.blocks is None:
         args.blocks = len(order)
+    if args.rotate:
+        args.annotators = args.annotators or len(conds)
+        try:
+            plan = rotation_plan(conds, args.blocks, args.annotators)
+        except ValueError as e:
+            ap.error(str(e))
     llm = {"llm_model": args.llm_model, "llm_base_url": args.llm_base_url,
            "llm_provider": args.llm_provider}
 
-    base_cfg = json.loads((SOURCE_SESSION / "session.json").read_text())
+    root = Path(args.root) if args.root else ROOT
+    sessions_root = Path(args.out_dir) if args.out_dir else root / "sessions"
+    gold_file = root / "eval" / "out" / "study_gold.csv"
+    base_cfg = json.loads((root / "sessions" / "medmentions-st21pv" / "session.json").read_text())
+    overrides: dict = {}
+    if args.kb_url:
+        overrides["kb_url"] = args.kb_url
+    if args.graph_uri:
+        password = os.environ.get(args.graph_password_env, "")
+        if not password:
+            ap.error(f"--graph-uri needs the password in ${args.graph_password_env}")
+        overrides["graph"] = {
+            "uri": args.graph_uri, "user": args.graph_user, "password": password,
+            "database": args.graph_database, "node_label": "Concept", "id_prop": "cui",
+            "rel_type": "RELATES_TO", "rel_prop": "rel", "name_prop": "name",
+        }
     df = pd.read_csv(base_cfg["input_path"], dtype=str, keep_default_na=False)
 
     # A readable type for the annotator; the raw TUI stays for scoring.
     df["entity_type_name"] = df["entity_type"].map(ST21PV_TYPE_NAMES).fillna(df["entity_type"])
 
     df = df[~df["document_id"].isin(SEEN_DOCUMENTS)]
+    for old_name in args.exclude_session:
+        files = sorted((sessions_root / old_name).glob("input_*.csv")) or \
+            sorted((root / "sessions" / old_name).glob("input_*.csv"))
+        if not files:
+            ap.error(f"--exclude-session: no input file found for session '{old_name}'")
+        skipped = set(pd.read_csv(files[0], dtype=str, keep_default_na=False)["document_id"])
+        print(f"leaving out {len(skipped)} document(s) of {old_name}")
+        df = df[~df["document_id"].isin(skipped)]
 
     # Answers leave the session here and live only in GOLD_FILE from now on.
     session_all, gold_all = split_gold(df)
     blocks = select_blocks(session_all, args.blocks, args.size, seed=args.seed)
     used_uids: list[str] = []
 
-    for slot, (docs, condition) in enumerate(zip(blocks, order), start=1):
+    jobs = ([(slot, docs, cond) for slot, docs in enumerate(blocks, start=1) for cond in conds]
+            if args.rotate else
+            [(slot, docs, cond) for slot, (docs, cond) in enumerate(zip(blocks, order), start=1)])
+    names: dict[tuple[int, str], str] = {}
+    session_count = 0
+    for slot, docs, condition in jobs:
         name = f"{args.prefix}-{slot}-{condition.lower()}"
+        names[(slot, condition)] = name
         block_df = session_all[session_all["document_id"].isin(docs)].reset_index(drop=True)
         print(f"{name:20s} {condition}  {len(docs):2d} docs  {len(block_df):3d} mentions")
+        session_count += 1
         if args.dry_run:
             continue
 
-        sdir = ROOT / "sessions" / name
+        sdir = sessions_root / name
         sdir.mkdir(parents=True, exist_ok=True)
         inp = sdir / f"input_{name}.csv"
         block_df.to_csv(inp, index=False)
 
-        cfg = study_session_config(base_cfg, name, inp, condition, args.feedback, llm)
+        ov = dict(overrides)
+        shown_dir = Path(args.deploy_root) / name if args.deploy_root else sdir
+        if args.deploy_root:
+            # the server only reads a session's own folder: its context is copied in
+            ctx_src = Path(base_cfg["context_folder"])
+            (sdir / "context").mkdir(exist_ok=True)
+            for doc in docs:
+                for f in ctx_src.glob(f"{glob.escape(doc)}.*"):
+                    shutil.copy(f, sdir / "context" / f.name)
+            ov["context_folder"] = str(shown_dir / "context")
+        cfg = study_session_config(base_cfg, name, shown_dir / inp.name, condition,
+                                   args.feedback, llm, ov)
         (sdir / "session.json").write_text(json.dumps(cfg, indent=2))
         used_uids.extend(block_df[UID_COL].tolist())
+
+    if args.rotate:
+        rows = [{**row, "session": names[(row["block"], row["condition"])],
+                 "mentions": int(session_all["document_id"].isin(blocks[row["block"] - 1]).sum())}
+                for row in plan]
+        print("\nannotator  position  block  condition  session")
+        for r in rows:
+            print(f"{r['annotator']:9s}  {r['position']:8d}  {r['block']:5d}  "
+                  f"{r['condition']:9s}  {r['session']}")
+        if not args.dry_run:
+            out = root / "eval" / "out" / f"{args.prefix}_assignments.csv"
+            pd.DataFrame(rows).to_csv(out, index=False)
+            print(f"assignments: {out}")
 
     # Optional debug session: gold VISIBLE, on documents no study block uses, so
     # inspecting retrieval failures can never contaminate the study.
@@ -278,7 +411,7 @@ def main(argv: list[str] | None = None) -> None:
             session_all[session_all["document_id"].isin(spare)], 1, args.size, seed=args.seed + 1
         )[0]
         dbg_df = session_all[session_all["document_id"].isin(dbg_docs)].reset_index(drop=True)
-        sdir = ROOT / "sessions" / "debug-gold"
+        sdir = sessions_root / "debug-gold"
         sdir.mkdir(parents=True, exist_ok=True)
         inp = sdir / "input_debug-gold.csv"
         dbg_df.to_csv(inp, index=False)
@@ -308,7 +441,7 @@ def main(argv: list[str] | None = None) -> None:
         dev_df = session_all[session_all["document_id"].isin(dev_docs)].reset_index(drop=True)
         print(f"\ndev-llm             DEV    {len(dev_docs):2d} docs  {len(dev_df):3d} mentions")
         if not args.dry_run:
-            sdir = ROOT / "sessions" / "dev-llm"
+            sdir = sessions_root / "dev-llm"
             sdir.mkdir(parents=True, exist_ok=True)
             inp = sdir / "input_dev-llm.csv"
             dev_df.to_csv(inp, index=False)
@@ -326,10 +459,10 @@ def main(argv: list[str] | None = None) -> None:
     if args.dry_run:
         print("\n(dry run — nothing written)")
     else:
-        write_gold(gold_all[gold_all[UID_COL].isin(used_uids)])
+        write_gold(gold_all[gold_all[UID_COL].isin(used_uids)], gold_file)
         total = sum(len(session_all[session_all["document_id"].isin(b)]) for b in blocks)
-        print(f"\n{args.blocks} sessions written · {total} mentions total")
-        print(f"gold (kept OUT of sessions): {GOLD_FILE}")
+        print(f"\n{session_count} sessions written · {total} mentions in {args.blocks} blocks")
+        print(f"gold (kept OUT of sessions): {gold_file}")
         print(f"context folder: {base_cfg.get('context_folder')}")
         print("KB endpoint   :", base_cfg["kbs"][0]["endpoint_url"])
 
