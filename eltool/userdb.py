@@ -448,15 +448,19 @@ def update_user(user_id: int, role: str | None = None, active: bool | None = Non
 
 
 def replace_memberships(user_id: int, session_names: list[str]) -> list[str]:
-    """Make ``session_names`` exactly the user's memberships, atomically.
+    """Make ``session_names`` exactly the user's memberships, atomically, except
+    that the user stays a member of every session they own (an owner is never
+    locked out of their own self-service session by an admin's edit).
     Raises LookupError if the user does not exist. Returns the new sorted list."""
-    wanted = sorted(set(session_names))
     conn = connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
         with conn:
             if conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone() is None:
                 raise LookupError(f"No user with id {user_id}")
+            owned = {r["session_name"] for r in conn.execute(
+                "SELECT session_name FROM session_owners WHERE owner_id = ?", (user_id,))}
+            wanted = sorted(set(session_names) | owned)
             conn.execute("DELETE FROM memberships WHERE user_id = ?", (user_id,))
             conn.executemany(
                 "INSERT INTO memberships (session_name, user_id) VALUES (?, ?)",

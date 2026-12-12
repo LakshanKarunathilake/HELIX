@@ -331,8 +331,11 @@ def _test_policy(user: userdb.User | None, session_name: str | None) -> Outbound
     """The outbound policy of a connection test. An admin (or auth off): ADMIN,
     as before. Anyone else: strict, a named session must be their own (404
     otherwise, whether or not it exists), and the test counts against their
-    hourly limit (429)."""
+    hourly limit (429). An admin testing for a named self-service session
+    (one with an owner row) gets that session's strict policy, as its calls do."""
     if user is None or user.role == "admin":
+        if session_name and SLUG_RE.fullmatch(session_name):
+            return policy_for(session_name)
         return ADMIN
     if session_name and userdb.owner_of(session_name) != user.id:
         raise HTTPException(404, "Session not found")
@@ -748,7 +751,8 @@ def update_session(name: str, body: dict = Body(...), admin=Depends(session_owne
             raise HTTPException(400, _safe_validation_error(e))
         except Exception as e:
             raise HTTPException(400, f"Could not save session ({type(e).__name__})")
-        _check_hosted_urls(cfg)
+        # a self-service session keeps its strict rules when an admin saves it
+        _check_hosted_urls(cfg, policy_for(name))
     try:
         cfg.save(session_config_path(name))
         df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
@@ -817,6 +821,9 @@ def delete_session(name: str, user=Depends(session_owner_access)):
     path = session_dir(_require_session_name(name))
     with _WRITE_LOCK:   # no save can log a decision between the check and the delete
         if not path.exists():
+            if auth_enabled() and userdb.owner_of(name) is not None:
+                # a stranded slot: the folder is gone but the owner row is not
+                return _clear_stranded(name, user)
             raise HTTPException(404, "Session not found")
         if user is not None and user.role != "admin":
             # session_owner_access: the owner of this self-service session. Their
@@ -842,6 +849,25 @@ def delete_session(name: str, user=Depends(session_owner_access)):
             userdb.delete_memberships_for_session(name)
             userdb.delete_owner(name)   # no-op for an admin-made session
             invites.forget_session(name)
+    return {"ok": True}
+
+
+def _clear_stranded(name: str, user: userdb.User | None) -> dict:
+    """Free the slot of a self-service session whose folder is gone (the owner
+    row would otherwise count against its owner's quota for ever). The owner
+    may do it under the same rule as a delete (their own logged work goes, and
+    anyone else's needs an admin); an admin may always, and the log is kept."""
+    if user is not None and user.role != "admin":
+        ask_admin = HTTPException(409, "Ask an admin to delete this session")
+        if not decisions.only_user_logged(name, user.id):
+            raise ask_admin
+        try:
+            decisions.delete_history(name, only_user=user.id)
+        except ValueError:
+            raise ask_admin from None
+    userdb.delete_memberships_for_session(name)
+    userdb.delete_owner(name)
+    invites.forget_session(name)
     return {"ok": True}
 
 

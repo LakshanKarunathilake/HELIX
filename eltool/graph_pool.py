@@ -16,25 +16,31 @@ class GraphClientPool:
     """LRU pool keyed on the full connection (uri, credentials, schema), on
     whether the strict self-service rules apply and on the owner, so a strict
     client is never shared with an admin one, nor counted against another
-    owner's call limits."""
+    owner's call limits.
+
+    Strict (self-service) clients live in their own partition, with its own
+    ``max_size``: however many self-service connections come and go, they can
+    only evict (and close) each other, never an admin session's client."""
 
     def __init__(self, max_size: int = 32):
         self.max_size = max_size
-        self._clients: OrderedDict[str, Neo4jGraphClient] = OrderedDict()
+        self._clients: OrderedDict[str, Neo4jGraphClient] = OrderedDict()   # admin
+        self._strict: OrderedDict[str, Neo4jGraphClient] = OrderedDict()    # self-service
         self._lock = threading.Lock()
 
     def get(self, conn: GraphConnection, policy: OutboundPolicy = ADMIN) -> Neo4jGraphClient:
         key = f"strict={policy.strict}:owner={policy.owner_id}:{conn.model_dump_json()}"
+        part = self._strict if policy.strict else self._clients
         evicted: list[Neo4jGraphClient] = []
         with self._lock:
-            client = self._clients.get(key)
+            client = part.get(key)
             if client is not None:
-                self._clients.move_to_end(key)
+                part.move_to_end(key)
             else:
                 client = Neo4jGraphClient.from_connection(conn, policy)
-                self._clients[key] = client
-                while len(self._clients) > self.max_size:
-                    _, old = self._clients.popitem(last=False)
+                part[key] = client
+                while len(part) > self.max_size:
+                    _, old = part.popitem(last=False)
                     evicted.append(old)
         for old in evicted:
             try:

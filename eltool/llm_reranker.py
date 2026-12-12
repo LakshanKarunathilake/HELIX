@@ -108,10 +108,26 @@ _ALLOWED_HEADERS = frozenset({
 })
 
 
+# The same for a self-service Anthropic call: the SDK also sends a bearer
+# token from ANTHROPIC_AUTH_TOKEN (and any custom headers) from the server's
+# environment; only the session's own x-api-key may go.
+_ALLOWED_ANTHROPIC_HEADERS = frozenset({
+    "x-api-key", "anthropic-version", "content-type", "accept", "user-agent",
+    "host", "content-length", "transfer-encoding", "accept-encoding",
+})
+
+
 def _drop_unlisted_headers(request: httpx.Request) -> None:
     for name in list(request.headers.keys()):
         low = name.lower()
         if low not in _ALLOWED_HEADERS and not low.startswith("x-stainless-"):
+            del request.headers[name]
+
+
+def _drop_unlisted_anthropic_headers(request: httpx.Request) -> None:
+    for name in list(request.headers.keys()):
+        low = name.lower()
+        if low not in _ALLOWED_ANTHROPIC_HEADERS and not low.startswith("x-stainless-"):
             del request.headers[name]
 
 
@@ -408,11 +424,12 @@ class LLMReranker:
     def _http_client(self):
         """No redirects. For a self-service session also: connections only to
         checked public addresses (``pinning``), replies capped in size, the
-        server's environment ignored, and for the OpenAI-compatible provider
-        only the allowed request headers."""
+        server's environment ignored, and only the allowed request headers
+        (so no credential from the server's environment is sent)."""
         if not self.policy.strict:
             return httpx.Client(follow_redirects=False, timeout=self.timeout)
-        hooks = {"request": [_drop_unlisted_headers]} if self.provider == "openai" else {}
+        hooks = {"request": [_drop_unlisted_headers if self.provider == "openai"
+                             else _drop_unlisted_anthropic_headers]}
         try:
             transport = _base_transport()
         except UnsafeURLError as e:     # pinning unavailable: no call is made
@@ -592,6 +609,9 @@ class LLMReranker:
             # A self-service answer never shares an entry with one produced
             # with the server's key (admin keys are unchanged by this field).
             body["strict"] = True
+        if self.policy.strict:
+            # nor with another owner's: each owner pays for their own answers
+            body["owner"] = self.policy.owner_id
         if extra is not None:
             body["extra"] = extra
         payload = json.dumps(body, sort_keys=True, ensure_ascii=False)

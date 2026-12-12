@@ -85,11 +85,17 @@ _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
 
 def _is_public(a: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if a.version == 6 and a.is_site_local:
+        return False        # fec0::/10: deprecated, but routed inside some sites
     if a.version == 6 and a.ipv4_mapped is not None:
         a = a.ipv4_mapped
     elif a.version == 6 and a in _NAT64:
         # the well-known NAT64 prefix reaches the IPv4 address it embeds
         a = ipaddress.IPv4Address(int(a) & 0xFFFFFFFF)
+    elif a.version == 6 and a.sixtofour is not None:
+        # 6to4 (2002::/16) reaches the IPv4 address it embeds, whatever this
+        # Python's patch level says about the prefix itself
+        a = a.sixtofour
     # is_global excludes private, loopback, link-local, reserved, CGNAT
     # (100.64.0.0/10) and the other IANA special-purpose ranges.
     return a.is_global and not a.is_multicast

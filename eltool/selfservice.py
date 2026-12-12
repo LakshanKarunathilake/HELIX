@@ -35,34 +35,61 @@ class SelfServiceSettings:
     signup_sessions: tuple[str, ...]
 
 
-def _int(name: str, default: int) -> int:
+def _int(name: str, default: int, lo: int, hi: int) -> int:
+    """The whole number in ``name``, or ``default`` if blank or not a number,
+    then clamped to ``lo..hi`` (a negative or absurd value takes the nearest
+    bound: the strictest for a negative, never "no limit")."""
     try:
-        return int(os.environ.get(name, "").strip())
+        value = int(os.environ.get(name, "").strip())
     except ValueError:
-        return default
+        value = default
+    return max(lo, min(hi, value))
 
 
 def _flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+# Bounds of the numeric settings. 0 is allowed only where it reads as "none
+# at all": no new accounts, no self-service sessions, no connection tests, no
+# outbound calls. Sizes, rows and parallel slots are at least 1 (0 or less would
+# turn a cap off or make it meaningless); the upper bounds only stop absurd values.
+_BOUNDS = {
+    "HELIX_MAX_ACCOUNTS": (0, 1_000_000),
+    "HELIX_SELF_MAX_SESSIONS": (0, 1_000),
+    "HELIX_SELF_MAX_UPLOAD_MB": (1, 1_024),
+    "HELIX_SELF_MAX_ROWS": (1, 10_000_000),
+    "HELIX_SELF_MAX_CONTEXT_MB": (1, 1_024),
+    "HELIX_SELF_TESTS_PER_HOUR": (0, 1_000_000),
+    "HELIX_SELF_CALLS_PER_HOUR": (0, 100_000_000),
+    "HELIX_SELF_PARALLEL_CALLS": (1, 1_000),
+    "HELIX_SELF_MAX_RESPONSE_KB": (1, 1_048_576),
+    "HELIX_SELF_GLOBAL_PARALLEL_CALLS": (1, 10_000),
+    "HELIX_SELF_LLM_PARALLEL": (1, 1_000),
+}
+
+
+def _setting(name: str, default: int) -> int:
+    return _int(name, default, *_BOUNDS[name])
+
+
 def settings() -> SelfServiceSettings:
     return SelfServiceSettings(
         open_signup=_flag("HELIX_OPEN_SIGNUP"),
-        max_accounts=_int("HELIX_MAX_ACCOUNTS", 200),
-        max_sessions=_int("HELIX_SELF_MAX_SESSIONS", 3),
-        max_upload_mb=_int("HELIX_SELF_MAX_UPLOAD_MB", 5),
-        max_rows=_int("HELIX_SELF_MAX_ROWS", 5000),
-        max_context_mb=_int("HELIX_SELF_MAX_CONTEXT_MB", 10),
-        tests_per_hour=_int("HELIX_SELF_TESTS_PER_HOUR", 20),
-        calls_per_hour=_int("HELIX_SELF_CALLS_PER_HOUR", 20000),
-        parallel_calls=_int("HELIX_SELF_PARALLEL_CALLS", 8),
-        max_response_kb=_int("HELIX_SELF_MAX_RESPONSE_KB", 2048),
+        max_accounts=_setting("HELIX_MAX_ACCOUNTS", 200),
+        max_sessions=_setting("HELIX_SELF_MAX_SESSIONS", 3),
+        max_upload_mb=_setting("HELIX_SELF_MAX_UPLOAD_MB", 5),
+        max_rows=_setting("HELIX_SELF_MAX_ROWS", 5000),
+        max_context_mb=_setting("HELIX_SELF_MAX_CONTEXT_MB", 10),
+        tests_per_hour=_setting("HELIX_SELF_TESTS_PER_HOUR", 20),
+        calls_per_hour=_setting("HELIX_SELF_CALLS_PER_HOUR", 20000),
+        parallel_calls=_setting("HELIX_SELF_PARALLEL_CALLS", 8),
+        max_response_kb=_setting("HELIX_SELF_MAX_RESPONSE_KB", 2048),
         # all self-service owners together: outbound calls at the same moment
-        global_parallel_calls=_int("HELIX_SELF_GLOBAL_PARALLEL_CALLS", 12),
+        global_parallel_calls=_setting("HELIX_SELF_GLOBAL_PARALLEL_CALLS", 12),
         # all self-service owners together: LLM requests at the same moment
         # (separate from the admin sessions' HELIX_LLM_MAX_CONCURRENCY slots)
-        llm_parallel=_int("HELIX_SELF_LLM_PARALLEL", 2),
+        llm_parallel=_setting("HELIX_SELF_LLM_PARALLEL", 2),
         signup_sessions=tuple(
             p.strip() for p in os.environ.get("HELIX_SIGNUP_SESSIONS", "").split(",")
             if p.strip()),
