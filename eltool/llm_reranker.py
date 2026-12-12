@@ -396,9 +396,13 @@ class LLMReranker:
         if not self.policy.strict:
             return httpx.Client(follow_redirects=False, timeout=self.timeout)
         hooks = {"request": [_drop_unlisted_headers]} if self.provider == "openai" else {}
+        try:
+            transport = _base_transport()
+        except UnsafeURLError as e:     # pinning unavailable: no call is made
+            raise LLMRerankError(str(e)) from e
         return pinning.pinned_httpx_client(
             self.base_url, self.timeout,
-            transport=_CappedTransport(_base_transport(), limits.max_response_bytes),
+            transport=_CappedTransport(transport, limits.max_response_bytes),
             event_hooks=hooks,
         )
 

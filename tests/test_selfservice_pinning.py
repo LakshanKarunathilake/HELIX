@@ -432,3 +432,111 @@ def test_cache_key_keeps_admin_and_self_service_answers_apart(monkeypatch):
 def test_graph_client_from_connection_is_not_strict_by_default():
     conn = GraphConnection(uri="bolt://localhost:7687", password="x")
     assert Neo4jGraphClient.from_connection(conn).strict is False
+
+
+# ── failing closed when a library internal changes ───────────────────────────
+
+def _urllib3_ignores_pinned_pools(monkeypatch):
+    from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+    from urllib3.poolmanager import PoolManager
+    orig = PoolManager._new_pool
+
+    def ignoring(self, scheme, host, port, request_context=None):
+        self.pool_classes_by_scheme = {"http": HTTPConnectionPool,
+                                       "https": HTTPSConnectionPool}
+        return orig(self, scheme, host, port, request_context)
+
+    monkeypatch.setattr(PoolManager, "_new_pool", ignoring)
+
+
+def _urllib3_connects_without_new_conn(monkeypatch):
+    from urllib3.connection import HTTPSConnection
+    from urllib3.util import connection
+
+    def connect(self):      # dials by name: a second, unchecked lookup
+        self.sock = connection.create_connection((self.host, self.port), 5)
+
+    monkeypatch.setattr(HTTPSConnection, "connect", connect)
+
+
+def test_kb_refuses_when_urllib3_ignores_the_pinned_classes(net, monkeypatch):
+    _urllib3_ignores_pinned_pools(monkeypatch)
+    net.answers = [[PUBLIC], [PRIVATE]]
+    with pytest.raises(UnsafeURLError, match=pinning.CANNOT_VERIFY):
+        pinning.pinned_requests_session(KB)
+    with pytest.raises(UnsafeURLError, match=pinning.CANNOT_VERIFY):
+        KBClient(_kb(), policy=STRICT).query("lung")
+    net.answers = [[PUBLIC]]            # fetch_entity checks two URLs; keep both public
+    with pytest.raises(UnsafeURLError, match=pinning.CANNOT_VERIFY):
+        fetch_entity(_kb(), "C1", policy=STRICT)
+    assert net.connects == [] and net.tls == []
+
+
+def test_kb_refuses_when_urllib3_connect_stops_using_new_conn(net, monkeypatch):
+    _urllib3_connects_without_new_conn(monkeypatch)
+    net.answers = [[PUBLIC], [PRIVATE]]
+    with pytest.raises(UnsafeURLError, match=pinning.CANNOT_VERIFY):
+        pinning.pinned_requests_session(KB)
+    with pytest.raises(UnsafeURLError, match=pinning.CANNOT_VERIFY):
+        KBClient(_kb(), policy=STRICT).query("lung")
+    assert net.connects == [] and net.tls == []
+
+
+def test_a_connection_opened_some_other_way_is_closed_before_tls(net, monkeypatch):
+    # Defence in depth behind the construction check: if a socket is ever
+    # opened without the pinned dial, it is closed before TLS or any byte.
+    _urllib3_connects_without_new_conn(monkeypatch)
+    monkeypatch.setattr(pinning, "_require_pinned", lambda *a: None)
+    closed = []
+    monkeypatch.setattr(socket.socket, "close", lambda sock: closed.append(sock))
+    with pinning.pinned_requests_session(KB) as s, \
+            pytest.raises(UnsafeURLError, match=pinning.CANNOT_VERIFY):
+        s.get(KB, timeout=5)
+    assert net.tls == [] and closed
+
+
+@pytest.fixture
+def no_private_httpcore(monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "httpcore._backends.sync", None)
+    monkeypatch.setattr(pinning, "_BACKEND_CLASS", None)
+
+
+def test_llm_refuses_when_the_httpcore_internals_are_missing(net, no_private_httpcore):
+    with pytest.raises(UnsafeURLError, match=pinning.CANNOT_VERIFY):
+        pinning.PinnedHTTPTransport()
+    with pytest.raises(UnsafeURLError, match=pinning.CANNOT_VERIFY):
+        pinning.pinned_httpx_client(LLM, 5.0)
+    with pytest.raises(LLMRerankError, match=pinning.CANNOT_VERIFY):
+        _llm().rank("lung", "", _cands())
+    assert net.connects == [] and net.tls == []
+    # admin clients do not depend on them
+    admin = LLMReranker(model="m", provider="openai", base_url="http://x/v1", api_key="k")
+    assert type(admin._http_client()._transport) is httpx.HTTPTransport
+
+
+def test_llm_refuses_when_the_transport_pool_changed(net, monkeypatch):
+    monkeypatch.setattr(pinning, "_BACKEND_CLASS", None)
+    orig = httpx.HTTPTransport.__init__
+
+    def init(self, *a, **k):
+        orig(self, *a, **k)
+        del self._pool._ssl_context         # an internal renamed upstream
+
+    monkeypatch.setattr(httpx.HTTPTransport, "__init__", init)
+    with pytest.raises(UnsafeURLError, match=pinning.CANNOT_VERIFY):
+        pinning.PinnedHTTPTransport()
+    assert net.connects == []
+
+
+def test_the_clients_import_without_the_private_httpcore_modules():
+    import subprocess
+    import sys
+    from pathlib import Path
+    code = ("import sys; sys.modules['httpcore._backends.sync'] = None\n"
+            "import eltool.pinning, eltool.kb_client, eltool.llm_reranker\n"
+            "print('imported')\n")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         cwd=Path(__file__).resolve().parents[1], timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert "imported" in out.stdout

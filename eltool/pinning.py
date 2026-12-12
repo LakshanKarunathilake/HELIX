@@ -23,13 +23,12 @@ settings, ``.netrc``, CA-bundle variables). Admin calls do not come here.
 from __future__ import annotations
 
 import socket
+import ssl
 from typing import Iterable
 from urllib.parse import urlsplit
 
-import httpcore
 import httpx
 import requests
-from httpcore._backends.sync import SyncStream  # the stream SyncBackend returns
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
@@ -39,6 +38,11 @@ from . import hosting
 from .hosting import UnsafeURLError
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+
+# The refusal when the libraries no longer let a connection be pinned (for
+# example after an upgrade changed an internal this module relies on): the
+# call is not made rather than made unpinned.
+CANNOT_VERIFY = "Could not verify this connection, so it was not made."
 
 
 def resolve_checked(host: str, port: int, *, strict: bool) -> list[str]:
@@ -92,7 +96,19 @@ class _PinnedConnectionMixin:
     ``self.host`` is left as the original name, so the Host header, SNI
     (``server_hostname``) and the certificate's host-name match use it."""
 
+    _pinned_dialled = False
+
+    def connect(self):
+        # Fail closed if urllib3 ever opens the socket some other way than
+        # through _new_conn below: close it before anything is sent.
+        self._pinned_dialled = False
+        super().connect()
+        if not self._pinned_dialled:
+            self.close()
+            raise UnsafeURLError(CANNOT_VERIFY)
+
     def _new_conn(self) -> socket.socket:
+        self._pinned_dialled = True
         timeout = self.timeout if isinstance(self.timeout, (int, float)) else None
         try:
             return _dial(self.host, self.port, timeout,
@@ -161,6 +177,33 @@ class _PinnedSession(requests.Session):
         return super().request(method, url, *args, **kwargs)
 
 
+_PINNED_POOLS = (_PinnedHTTPPool, _PinnedHTTPSPool)
+_PINNED_CONNS = (_PinnedHTTPConnection, _PinnedHTTPSConnection)
+
+
+def _require_pinned(adapter: _PinnedAdapter, origin: tuple[str, int]) -> None:
+    """Refuse (``CANNOT_VERIFY``) unless urllib3 will use the pinned classes for
+    this origin and its ``connect`` still opens the socket via ``_new_conn``.
+    Opens no socket and makes no lookup."""
+    host, port = origin
+    try:
+        for scheme in ("https", "http"):
+            pool = adapter.poolmanager.connection_from_host(host, port, scheme)
+            cls = pool.ConnectionCls
+            if (not isinstance(pool, _PINNED_POOLS) or cls not in _PINNED_CONNS
+                    or cls._new_conn is not _PinnedConnectionMixin._new_conn
+                    or cls.connect is not _PinnedConnectionMixin.connect):
+                raise UnsafeURLError(CANNOT_VERIFY)
+            base = HTTPSConnection if scheme == "https" else HTTPConnection
+            if "_new_conn" not in getattr(base.connect, "__code__", None).co_names:
+                raise UnsafeURLError(CANNOT_VERIFY)
+        adapter.poolmanager.clear()
+    except UnsafeURLError:
+        raise
+    except Exception as e:      # an internal moved: refuse, do not go unpinned
+        raise UnsafeURLError(CANNOT_VERIFY) from e
+
+
 def pinned_requests_session(url: str) -> requests.Session:
     """A ``requests`` session for ``url``'s host that connects only to checked
     addresses of it, verifies its certificate against that host name, follows
@@ -176,52 +219,95 @@ def pinned_requests_session(url: str) -> requests.Session:
         s.adapters.pop(prefix)
     s.mount("https://", adapter)
     s.mount("http://", adapter)
+    try:
+        _require_pinned(adapter, origin)
+    except UnsafeURLError:
+        s.close()
+        raise
     return s
 
 
 # ── httpx / httpcore ─────────────────────────────────────────────────────────
 
-class _PinnedBackend(httpcore.NetworkBackend):
-    """httpcore backend whose TCP connects go to a checked address. httpcore
-    then starts TLS with ``server_hostname`` set to the original host."""
+_BACKEND_CLASS = None
 
-    def connect_tcp(self, host, port, timeout=None, local_address=None,
-                    socket_options=None):
-        source = None if local_address is None else (local_address, 0)
-        options = list(socket_options or []) + [
-            (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)]
-        try:
-            sock = _dial(host, port, timeout, source_address=source,
-                         socket_options=options)
-        except UnsafeURLError:
-            raise
-        except socket.timeout as e:
-            raise httpcore.ConnectTimeout(str(e)) from e
-        except OSError as e:
-            raise httpcore.ConnectError(str(e)) from e
-        return SyncStream(sock)
 
-    def connect_unix_socket(self, path, timeout=None, socket_options=None):
-        raise UnsafeURLError("A pinned connection does not use a Unix socket")
+def _pinned_backend_class():
+    """The httpcore network backend class, built on first strict use.
 
-    def sleep(self, seconds: float) -> None:
-        httpcore.SyncBackend().sleep(seconds)
+    httpcore and its private ``SyncStream`` are imported here, not at module
+    import, so a change in them can only stop strict calls (which then fail
+    closed), never admin calls or the import of the KB and LLM clients."""
+    global _BACKEND_CLASS
+    if _BACKEND_CLASS is not None:
+        return _BACKEND_CLASS
+    import httpcore
+    from httpcore._backends.sync import SyncStream  # the stream SyncBackend returns
+
+    class _PinnedBackend(httpcore.NetworkBackend):
+        """httpcore backend whose TCP connects go to a checked address.
+        httpcore then starts TLS with ``server_hostname`` set to the original
+        host."""
+
+        def connect_tcp(self, host, port, timeout=None, local_address=None,
+                        socket_options=None):
+            source = None if local_address is None else (local_address, 0)
+            options = list(socket_options or []) + [
+                (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)]
+            try:
+                sock = _dial(host, port, timeout, source_address=source,
+                             socket_options=options)
+            except UnsafeURLError:
+                raise
+            except socket.timeout as e:
+                raise httpcore.ConnectTimeout(str(e)) from e
+            except OSError as e:
+                raise httpcore.ConnectError(str(e)) from e
+            return SyncStream(sock)
+
+        def connect_unix_socket(self, path, timeout=None, socket_options=None):
+            raise UnsafeURLError("A pinned connection does not use a Unix socket")
+
+        def sleep(self, seconds: float) -> None:
+            httpcore.SyncBackend().sleep(seconds)
+
+    _BACKEND_CLASS = (httpcore, _PinnedBackend)
+    return _BACKEND_CLASS
 
 
 class PinnedHTTPTransport(httpx.HTTPTransport):
     """``httpx.HTTPTransport`` (certificate verification on, no proxy, no
-    environment) whose connections go only to checked addresses."""
+    environment) whose connections go only to checked addresses.
+
+    Raises ``UnsafeURLError(CANNOT_VERIFY)`` if the httpx/httpcore internals it
+    relies on are missing or changed, so a strict call fails closed."""
 
     def __init__(self) -> None:
         super().__init__(verify=True, trust_env=False, retries=0)
-        ssl_context = self._pool._ssl_context   # the verifying context built above
+        try:
+            httpcore, backend_cls = _pinned_backend_class()
+            ssl_context = self._pool._ssl_context   # the verifying context built above
+            if (not isinstance(ssl_context, ssl.SSLContext)
+                    or ssl_context.verify_mode != ssl.CERT_REQUIRED
+                    or not ssl_context.check_hostname):
+                raise UnsafeURLError(CANNOT_VERIFY)
+            backend = backend_cls()
+            pool = httpcore.ConnectionPool(
+                ssl_context=ssl_context,
+                max_connections=100, max_keepalive_connections=20, keepalive_expiry=5.0,
+                http1=True, http2=False, retries=0,
+                network_backend=backend,
+            )
+            if getattr(pool, "_network_backend", None) is not backend:
+                raise UnsafeURLError(CANNOT_VERIFY)
+        except UnsafeURLError:
+            self._pool.close()
+            raise
+        except Exception as e:      # an internal moved: refuse, do not go unpinned
+            self._pool.close()
+            raise UnsafeURLError(CANNOT_VERIFY) from e
         self._pool.close()
-        self._pool = httpcore.ConnectionPool(
-            ssl_context=ssl_context,
-            max_connections=100, max_keepalive_connections=20, keepalive_expiry=5.0,
-            http1=True, http2=False, retries=0,
-            network_backend=_PinnedBackend(),
-        )
+        self._pool = pool
 
 
 class _NoRedirectClient(httpx.Client):
