@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sys
 import threading
@@ -647,6 +648,35 @@ def _undo_self_service_create(name: str, owner_id: int, src: Path, dest: Path,
             logger.warning("The folder of failed session %s was left behind", name)
 
 
+_CREATE_MARKER = ".creating"   # in a session folder while its create is in flight
+
+
+def _marker_is(sess_path: Path, token: str) -> bool:
+    try:
+        return (sess_path / _CREATE_MARKER).read_text() == token
+    except OSError:
+        return False
+
+
+def _undo_own_create(token: str, name: str, owner_id: int, src: Path, dest: Path,
+                     sess_path: Path, *, moved: bool, was_member: bool) -> None:
+    """Undo a failed create, but only state that is provably this create's own:
+    a folder still carrying our marker (with its owner row), or, when the folder
+    is gone, the owner row if it is still ours. A folder with another marker, or
+    none, belongs to a later session of the same name (the owner deleted this
+    one and made it again): touch nothing. Under the write lock so a DELETE and
+    a new create cannot swap the state in between; the undo itself never takes it."""
+    with _WRITE_LOCK:
+        if sess_path.is_dir():
+            if not _marker_is(sess_path, token):
+                return
+            _undo_self_service_create(name, owner_id, src, dest, sess_path,
+                                      moved=moved, made_dir=True, was_member=was_member)
+        elif userdb.owner_of(name) == owner_id:
+            _undo_self_service_create(name, owner_id, src, dest, sess_path,
+                                      moved=False, made_dir=False, was_member=was_member)
+
+
 def _create_self_service(req: CreateSessionRequest, user: userdb.User) -> dict:
     """A non-admin's own session (HELIX_OPEN_SIGNUP on; ``_may_create`` checked it).
 
@@ -669,15 +699,37 @@ def _create_self_service(req: CreateSessionRequest, user: userdb.User) -> dict:
     if userdb.get_user(user.id) is None:
         raise HTTPException(403, "Your account was not found")
     was_member = userdb.is_member(name, user.id)
-    if not userdb.claim_session_slot(name, user.id, limit):
+    sess_path = session_dir(name)
+    dest = input_copy_path(name, filename)
+    made_dir = moved = failed = False
+    token = secrets.token_hex(16)   # marks the folder as THIS create's own
+    # The slot (the owner row) and the folder come into being together, under the
+    # write lock: a DELETE takes the same lock, so it never meets an owner row
+    # whose folder is not there yet (it would treat that as a stranded slot, free
+    # it, and leave this create to finish an ownerless session). Both steps are
+    # quick; the slow host check below runs outside the lock.
+    with _WRITE_LOCK:
+        claimed = userdb.claim_session_slot(name, user.id, limit)
+        if claimed:
+            try:
+                sess_path.mkdir(parents=True)
+                made_dir = True
+                (sess_path / _CREATE_MARKER).write_text(token)
+            except Exception as e:
+                logger.warning("Creating the folder of session %s failed (%s)",
+                               name, type(e).__name__)
+                failed = True
+                _undo_self_service_create(name, user.id, src, dest, sess_path,
+                                          moved=False, made_dir=made_dir,
+                                          was_member=was_member)
+    if not claimed:
         if userdb.owner_of(name) is not None:
             raise taken
         raise HTTPException(409, f"You already have {userdb.count_owned(user.id)} of {limit} "
                             "sessions. Delete one to create another.")
+    if failed:
+        raise HTTPException(400, "Could not create the session")
 
-    sess_path = session_dir(name)
-    dest = input_copy_path(name, filename)
-    made_dir = moved = False
     try:
         try:
             kbs = [KBConfig(**k) for k in body.pop("kbs")]
@@ -691,17 +743,24 @@ def _create_self_service(req: CreateSessionRequest, user: userdb.User) -> dict:
         except ValueError as e:
             raise HTTPException(400, str(e))
         _check_gold_col(cfg, src)
-        sess_path.mkdir(parents=True)
-        made_dir = True
-        shutil.move(str(src), str(dest))
-        moved = True
-        cfg.save(session_config_path(name))
-        df, _ = load_input(dest, cfg.delimiter)
+        # the same file that is moved below, parsed before the global lock is held
+        df, _ = load_input(src, cfg.delimiter)
+        # One write section. The owner may have deleted the session (and made it
+        # again) while the host check ran: write only into the folder that still
+        # carries this create's own marker.
         with _WRITE_LOCK:
+            if (userdb.owner_of(name) != user.id or not sess_path.is_dir()
+                    or not _marker_is(sess_path, token)):
+                raise HTTPException(409, "This session was deleted while it was being "
+                                    "created. Create it again.")
+            shutil.move(str(src), str(dest))
+            moved = True
+            cfg.save(session_config_path(name))
             init_output(_out(name, user), df, [k.name for k in kbs], cfg.annotator)
+            (sess_path / _CREATE_MARKER).unlink(missing_ok=True)
     except BaseException as e:
-        _undo_self_service_create(name, user.id, src, dest, sess_path,
-                                  moved=moved, made_dir=made_dir, was_member=was_member)
+        _undo_own_create(token, name, user.id, src, dest, sess_path,
+                         moved=moved, was_member=was_member)
         if isinstance(e, HTTPException) or not isinstance(e, Exception):
             raise
         # Never echo str(e): it may hold the body (secrets).
