@@ -1,5 +1,12 @@
 """Static checks on the container build files; no Docker needed."""
+import argparse
+import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -133,3 +140,87 @@ def test_nginx_caps_the_request_body_where_it_proxies_the_api():
     assert re.search(r"location /api/ \{[^}]*proxy_pass http://api:8000;", server, re.S)
     # the web image is what serves that file
     assert "COPY docker/nginx.conf /etc/nginx/conf.d/default.conf" in lines("docker/Dockerfile.web")
+
+
+# ── the KB kit: the adapter is optional ──────────────────────────────────────
+
+KIT = ROOT / "deploy" / "kb-kit"
+KIT_ENV = {"INDEX_HOST_DIR": "/srv/index", "INDEX_PREFIX": "mesh-diseases",
+           "KB_AUTH_TOKEN": "t", "CF_TUNNEL_TOKEN": "t"}
+
+
+def kit_service(adapter_dir):
+    """The kit's ``kb`` service as ``docker compose config`` resolves it, with a clean
+    environment so that nothing of the developer's shell or kit .env leaks in."""
+    docker = shutil.which("docker")
+    if docker is None or subprocess.run([docker, "compose", "version"],
+                                        capture_output=True).returncode != 0:
+        pytest.skip("docker compose is not installed")
+    env_file = Path(tempfile.mkdtemp()) / "kit.env"
+    values = dict(KIT_ENV, **({"ADAPTER_HOST_DIR": adapter_dir} if adapter_dir is not None else {}))
+    env_file.write_text("".join(f"{k}={v}\n" for k, v in values.items()), encoding="utf-8")
+    try:
+        done = subprocess.run(
+            [docker, "compose", "-f", str(KIT / "docker-compose.yml"), "--env-file", str(env_file),
+             "config", "--format", "json"],
+            capture_output=True, text=True, timeout=60, env={k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "DOCKER_CONFIG")})
+    finally:
+        shutil.rmtree(env_file.parent, ignore_errors=True)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)["services"]["kb"]
+
+
+@pytest.mark.parametrize("adapter_dir", [None, ""], ids=["unset", "empty"])
+def test_kit_without_adapter_does_not_set_the_adapter_path(adapter_dir):
+    kb = kit_service(adapter_dir)
+    # the variable is empty (or absent), and the search server ignores an empty one
+    assert kb["environment"].get("KB_ADAPTER_PATH", "") == ""
+    assert not [v for v in kb["volumes"] if v["target"] == "/data/adapter" and v["source"] != str(KIT / "no-adapter")]
+    assert (KIT / "no-adapter").is_dir()     # the empty folder mounted in its place
+
+
+def test_kit_with_an_adapter_sets_the_path_and_mounts_the_folder():
+    kb = kit_service("/srv/adapter")
+    assert kb["environment"]["KB_ADAPTER_PATH"] == "/data/adapter"
+    mounts = {v["target"]: v for v in kb["volumes"]}
+    assert mounts["/data/adapter"]["source"] == "/srv/adapter"
+    assert mounts["/data/adapter"]["read_only"] is True
+    assert kb["environment"]["KB_INDEX_PATH"] == "/data/index/mesh-diseases"
+
+
+def test_kit_compose_text_makes_the_adapter_depend_on_the_folder_being_set():
+    text = (KIT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "KB_ADAPTER_PATH: ${ADAPTER_HOST_DIR:+/data/adapter}" in text
+    assert "${ADAPTER_HOST_DIR:-./no-adapter}:/data/adapter:ro" in text
+    assert "KB_ADAPTER_PATH: /data/adapter" not in text
+
+
+def test_kit_does_not_mount_a_local_search_server_config():
+    """The image's neutral config (adapter null) is what the kit runs with; the repository's
+    kb/config.yaml names the owner's own adapter folder and would bring adapter mode back."""
+    for service in yaml.safe_load((KIT / "docker-compose.yml").read_text(encoding="utf-8"))["services"].values():
+        assert not [v for v in service.get("volumes", []) if "config.yaml" in str(v)]
+
+
+def test_search_server_ignores_an_empty_adapter_path(monkeypatch):
+    """What the kit sends without an adapter (KB_ADAPTER_PATH set to ""), read the way
+    kb/server.py reads it, on top of the image's own config."""
+    sys.path.insert(0, str(ROOT / "kb"))
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    try:
+        import server
+    finally:
+        sys.path.remove(str(ROOT / "kb"))
+    args = argparse.Namespace(config=str(ROOT / "kb" / "config.container.yaml"), index_path=None,
+                              adapter_path=None, adapter_name=None, host=None, port=None)
+    for value in ("", None):
+        monkeypatch.setenv("KB_INDEX_PATH", "/data/index/mesh-diseases")
+        monkeypatch.delenv("KB_ADAPTER_NAME", raising=False)
+        if value is None:
+            monkeypatch.delenv("KB_ADAPTER_PATH", raising=False)
+        else:
+            monkeypatch.setenv("KB_ADAPTER_PATH", value)
+        cfg = server._resolve_config(args)
+        assert (cfg["adapter_path"], cfg["adapter_name"]) == (None, None)
+    monkeypatch.setenv("KB_ADAPTER_PATH", "/data/adapter")        # an explicit one still wins
+    assert server._resolve_config(args)["adapter_path"] == "/data/adapter"

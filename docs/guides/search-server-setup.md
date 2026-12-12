@@ -36,16 +36,14 @@ Open `.env` and set:
 | --- | --- |
 | `INDEX_HOST_DIR` | Full path of the folder that will hold your index files. |
 | `INDEX_PREFIX` | The index name without an extension, for example `mesh-diseases`. |
-| `ADAPTER_HOST_DIR` | The folder of your fine-tuned SapBERT adapter. Only for an index that was built with an adapter; see the note below if yours was not. |
+| `ADAPTER_HOST_DIR` | Optional. The folder of a fine-tuned SapBERT adapter, only for an index that was built with one. Leave this line out (or empty) for the MeSH index in step 2 or an index from the CSV builder: the server then starts without an adapter. |
 | `KB_AUTH_TOKEN` | A secret. Make one with `openssl rand -hex 32`. Keep it private. |
 
-**An index without an adapter** (the MeSH index in step 2 is one): the kit's
-`docker-compose.yml` as it stands always passes `KB_ADAPTER_PATH`, which makes the server load an
-adapter even when the index was built without one. For such an index, delete these two lines
-from the `kb` service in `docker-compose.yml` before you start it: the `KB_ADAPTER_PATH:
-/data/adapter` line under `environment`, and the `${ADAPTER_HOST_DIR}:/data/adapter:ro` line under
-`volumes`. Making the adapter optional in the kit is planned with the self-service sessions
-feature, and this note will go away then.
+**Adapter or not.** When `ADAPTER_HOST_DIR` is set, the kit passes `KB_ADAPTER_PATH` and mounts that
+folder, and the server loads the adapter. When it is not set, the kit sets neither, so the server
+embeds searches with the plain SapBERT model, which is what an index built without an adapter needs.
+Use the setting that matches how the index was built: an index built with an adapter searched
+without it (or the reverse) finds poor candidates.
 
 ## Step 2. Build an index
 
@@ -87,10 +85,38 @@ The server reads any index in the same three-file format:
 * `<prefix>_config.json`: `model_name`, `embedding_dim`, `normalized: true`, `max_length` and the
   other fields that `scripts/build_demo_index.py` writes. Copy its output as the template.
 
-A helper that builds these files from a CSV of ids and names, `scripts/build_index_from_csv.py`,
-is planned with the self-service sessions feature; this guide will be updated with its command
-when it exists. Until then, adapt `scripts/build_demo_index.py` (its `entries()` function builds
-the records).
+To build all three files from a CSV, use `scripts/build_index_from_csv.py`. The CSV has one row
+per concept: an id, a preferred name and, optionally, other names separated by `|`. For example,
+`terms/my-terms.csv`:
+
+```
+id,name,synonyms
+C0024117,Chronic obstructive pulmonary disease,COPD|chronic bronchitis
+C0004096,Asthma,
+C0011860,Type 2 diabetes,T2DM|adult-onset diabetes
+```
+
+Put the file in a folder called `terms` next to `docker-compose.yml`, then build the index in a
+one-off container (like option A, this embeds every name on the CPU):
+
+```bash
+docker compose run --rm --no-deps \
+  -v "$PWD/terms:/data/terms:ro" -v "<your INDEX_HOST_DIR>:/data/out" \
+  kb python scripts/build_index_from_csv.py --csv /data/terms/my-terms.csv --out /data/out/my-terms \
+  --id-column id --name-column name --alias-column synonyms
+```
+
+* `--alias-column` is optional. If your file uses `;` or tabs between columns, add
+  `--delimiter ";"` (or `--delimiter tab`).
+* Every name and alias becomes one searchable term, and the preferred name is what HELIX shows.
+  Rows with the same id are one concept, and it keeps every name from all of its rows.
+* A row with no id or no name is skipped. The command ends by saying how many rows it skipped,
+  for example `Indexed 7 terms to /data/out/my-terms: 3 entities, skipped 0 rows without an id or a name`.
+* Use `my-terms` as `INDEX_PREFIX`. The index is built with the plain SapBERT model and no adapter,
+  so leave `ADAPTER_HOST_DIR` out of `.env`. The build runs as root, so on Linux you need `sudo` to
+  delete or replace the files later.
+
+If you build the files some other way, give each record the keys above.
 
 The concept ids in your index must be the same ids you use as `cui` in your Neo4j graph, or the
 graph cannot connect the candidates. See [the Neo4j guide](neo4j-setup.md).

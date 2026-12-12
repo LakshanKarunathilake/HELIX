@@ -3,7 +3,8 @@
 Run your own KB search server and let a hosted HELIX use it. Your index never leaves your
 machine; HELIX only sends search queries to it.
 
-You need Docker, your FAISS index folder and your adapter folder.
+You need Docker and your FAISS index folder. An adapter folder is needed only if your index
+was built with a fine-tuned adapter.
 
 ## 1. Configure
 
@@ -13,7 +14,10 @@ cp .env.example .env
 
 Edit `.env`:
 
-* `INDEX_HOST_DIR`, `INDEX_PREFIX`, `ADAPTER_HOST_DIR`: where your index and adapter are.
+* `INDEX_HOST_DIR`, `INDEX_PREFIX`: where your index is, and its name without an extension.
+* `ADAPTER_HOST_DIR` (optional): the adapter folder, only for an index built with an adapter.
+  Leave it out for any other index (the MeSH demo index, or one from
+  `scripts/build_index_from_csv.py`): the server then starts without an adapter.
 * `KB_AUTH_TOKEN`: make one with `openssl rand -hex 32` and paste it in. Keep it secret.
 
 ## 2. Get a public address (Cloudflare Tunnel)

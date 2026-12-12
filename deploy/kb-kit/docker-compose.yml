@@ -14,13 +14,15 @@ services:
       KB_HOST: 0.0.0.0
       KB_PORT: "8765"
       KB_INDEX_PATH: /data/index/${INDEX_PREFIX}
-      KB_ADAPTER_PATH: /data/adapter
+      # Set only when ADAPTER_HOST_DIR is: an empty value is ignored by the search server,
+      # while any value would make it load an adapter.
+      KB_ADAPTER_PATH: ${ADAPTER_HOST_DIR:+/data/adapter}
       KB_AUTH_TOKEN: ${KB_AUTH_TOKEN:-}
       KMP_DUPLICATE_LIB_OK: "TRUE"
     volumes:
       - ${INDEX_HOST_DIR}:/data/index:ro
-      - ${ADAPTER_HOST_DIR}:/data/adapter:ro
-      - ../../kb/config.yaml:/app/kb/config.yaml:ro
+      # Without ADAPTER_HOST_DIR this mounts the empty no-adapter folder.
+      - ${ADAPTER_HOST_DIR:-./no-adapter}:/data/adapter:ro
     ports:
       - "127.0.0.1:8765:8765"
     restart: unless-stopped
