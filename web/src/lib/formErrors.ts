@@ -1,4 +1,7 @@
 import { ApiError } from '@/api/client'
+import { addressMessage } from '@/lib/connectionText'
+
+export { testMessage } from '@/lib/connectionText'
 
 /** The fields of the self-service form an error can be shown under. */
 export type FieldKey =
@@ -20,22 +23,8 @@ export interface FormErrors {
 export const NO_ERRORS: FormErrors = { fields: {}, other: [] }
 export const hasErrors = (e: FormErrors) => Object.keys(e.fields).length > 0 || e.other.length > 0
 
-const PUBLIC_HTTPS = "That address isn't public https"
-const PUBLIC_NEO4J = "That address isn't a public encrypted Neo4j address (neo4j+s or bolt+s)"
-const UNREACHABLE_HOST = "That host name can't be found"
 const GENERIC = 'Something went wrong. Try again.'
 const OFFLINE = "Couldn't reach the server. Check your connection and try again."
-
-/** What the server says about an address, in words that match the setup guides. The text after
- *  `field: ` never holds a secret (the server never echoes input), but it is technical, so the
- *  usual refusals are rephrased and anything else is shown as the server wrote it. */
-function addressMessage(kind: 'https' | 'neo4j', text: string): string {
-  if (/scheme|non-public|must not contain|ambiguous|has no host|Invalid URL/i.test(text)) {
-    return kind === 'https' ? PUBLIC_HTTPS : PUBLIC_NEO4J
-  }
-  if (/Cannot resolve host|did not resolve/i.test(text)) return UNREACHABLE_HOST
-  return text
-}
 
 /** Where a `loc: message` item from the API belongs. `loc` is `kbs[0].endpoint_url` (the
  *  save-time checks) or `kbs.0.endpoint_url` (a validation error). */
@@ -99,17 +88,4 @@ export function mapSaveError(err: unknown, where: 'save' | 'file' | 'context' = 
     out.other.push(item)
   }
   return out
-}
-
-/** A connection test's reply is `{ ok: false, error }` (the call itself succeeded), so the text
- *  is already free of exceptions; place it by what was tested. */
-export function testMessage(kind: 'kb' | 'graph', text: string): string {
-  const plain = text.replace(/^[A-Za-z_][\w.[\]]*: /, '')
-  // What a connection library raises names hosts, ports and retry counts: say it in words.
-  if (/ConnectionPool|Max retries|Errno|Traceback|urllib3|requests\.|socket|timed out|ServiceUnavailable|Couldn't connect/i.test(plain)) {
-    return kind === 'kb'
-      ? "Couldn't connect to that address. Check that the server is running and reachable over https."
-      : "Couldn't connect to that graph. Check the address, user and password, and that the server is running."
-  }
-  return addressMessage(kind === 'kb' ? 'https' : 'neo4j', plain).slice(0, 300)
 }

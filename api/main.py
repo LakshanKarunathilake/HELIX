@@ -46,7 +46,7 @@ from eltool.auth import (annotator_access, auth_gate, creator_access, csrf_gate,
                          require_admin, session_access, session_owner_access)
 from api import auth_routes, review_routes
 from eltool.context_upload import ContextUploadError, extract_context_zip
-from eltool.graph_client import GraphError, Neo4jGraphClient, load_neo4j_settings
+from eltool.graph_client import GraphDriverError, GraphError, Neo4jGraphClient, load_neo4j_settings
 from eltool.graph_pool import GraphClientPool, resolve_graph_client
 from eltool.hosting import UnsafeURLError
 from eltool.secrets import fill_graph_secret, fill_kb_secret, mask_session, merge_secrets
@@ -1584,6 +1584,37 @@ class GraphTestRequest(BaseModel):
     session_name: str | None = None   # reuse that session's stored password if unchanged
 
 
+# What a non-admin sees when a connection test fails in a way the code did not design.
+GENERIC_KB_TEST_ERROR = ("Couldn't connect to your search server. "
+                         "Check the address and the authorization header.")
+GENERIC_GRAPH_TEST_ERROR = "Couldn't connect to your graph. Check the address, user and password."
+
+# KB client messages the code builds itself (no library or remote-server text in them).
+_DESIGNED_KB_PREFIXES = (limits.TOO_LARGE, "KB redirected to", "Expected a list at response_path",
+                         "request_template did not render")
+
+
+def _test_error(e: Exception, user: userdb.User | None, generic: str) -> str:
+    """The ``error`` text of a failed connection test.
+
+    An admin (or auth off) gets ``str(e)`` as always. Anyone else gets it only
+    for the messages this code designed (address refusals, limits, "could not
+    verify", the KB client's own checks); any other exception (a library's or the
+    remote server's text) becomes ``generic``, and only its type is logged."""
+    if user is None or user.role == "admin":
+        return str(e)
+    text = str(e)
+    designed = (
+        isinstance(e, (UnsafeURLError, limits.LimitExceeded))
+        or (isinstance(e, GraphError) and not isinstance(e, GraphDriverError))
+        or (isinstance(e, ValueError) and text.startswith(_DESIGNED_KB_PREFIXES))
+    )
+    if designed:
+        return text
+    logger.warning("Connection test failed for user %s (%s)", user.id, type(e).__name__)
+    return generic
+
+
 @app.post("/api/graph/test")
 def graph_test(req: GraphTestRequest, user=Depends(_may_test)):
     """Check a Neo4j connection before saving it. Never raises; returns ok/error
@@ -1598,10 +1629,8 @@ def graph_test(req: GraphTestRequest, user=Depends(_may_test)):
     try:
         client = Neo4jGraphClient.from_connection(conn, **_strict_kw(policy))
         return {"ok": True, "nodes": client.ping()}
-    except GraphError as e:
-        return {"ok": False, "error": str(e)}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": _test_error(e, user, GENERIC_GRAPH_TEST_ERROR)}
     finally:
         if client is not None:
             client.close()
@@ -1962,7 +1991,7 @@ def test_kb(req: TestKBRequest, user=Depends(_may_test)):
         cands = KBClient(kb_cfg, policy=policy).query(req.label)
         return {"ok": True, "candidates": _serialize_candidates(cands)}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": _test_error(e, user, GENERIC_KB_TEST_ERROR)}
 
 
 # ── performance tracking (latency + memory) ───────────────────────────────────

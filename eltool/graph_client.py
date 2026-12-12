@@ -166,6 +166,12 @@ class GraphError(RuntimeError):
     """Raised when a graph query cannot be completed; callers degrade gracefully."""
 
 
+class GraphDriverError(GraphError):
+    """A GraphError whose text carries the Neo4j driver's own message (host, server
+    error codes). Its text is for an admin and the logs, never for a self-service
+    owner; every other GraphError text is built by this code and is safe to show."""
+
+
 def _ident(value: str, what: str) -> str:
     """Validate a Cypher identifier (label / property / rel type) before interpolation."""
     if not _IDENT_RE.match(value or ""):
@@ -298,7 +304,7 @@ class Neo4jGraphClient:
                 except UnsafeURLError as e:
                     raise GraphError(str(e)) from e
                 except Exception as e:
-                    raise GraphError(f"Could not connect to Neo4j at {self.uri}: {e}") from e
+                    raise GraphDriverError(f"Could not connect to Neo4j at {self.uri}: {e}") from e
             try:
                 if self.strict:
                     self._driver = driver
@@ -309,7 +315,7 @@ class Neo4jGraphClient:
                 self._driver.verify_connectivity()
             except Exception as e:
                 self._driver = None
-                raise GraphError(f"Could not connect to Neo4j at {self.uri}: {e}") from e
+                raise GraphDriverError(f"Could not connect to Neo4j at {self.uri}: {e}") from e
         return self._driver
 
     def _run(self, cypher: str, **params) -> list[dict[str, Any]]:
@@ -327,7 +333,7 @@ class Neo4jGraphClient:
             except GraphError:
                 raise
             except Exception as e:
-                raise GraphError(f"Cypher query failed: {e}") from e
+                raise GraphDriverError(f"Cypher query failed: {e}") from e
 
     def close(self) -> None:
         self._closed = True
