@@ -7,6 +7,7 @@ import { Annotate } from '@/pages/Annotate'
 import { Login } from '@/pages/Login'
 import { Users } from '@/pages/Users'
 import { Review } from '@/pages/Review'
+import { Help } from '@/pages/Help'
 import { AuthProvider, RequireAuth, RequireRole } from '@/hooks/useAuth'
 
 const adminOnly = (page: JSX.Element) => (
@@ -45,6 +46,7 @@ export default function App() {
                 <Route path="/" element={<Home />} />
                 <Route path="/configure" element={creatorOrOwner(<Configure />)} />
                 <Route path="/configure/:sessionName" element={creatorOrOwner(<Configure />)} />
+                <Route path="/help/:guide" element={<Help />} />
                 <Route path="/admin/users" element={adminOnly(<Users />)} />
                 <Route path="/annotate/:sessionName" element={<AnnotateRoute />} />
                 <Route

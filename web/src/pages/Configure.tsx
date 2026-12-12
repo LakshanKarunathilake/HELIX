@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Upload, Plus, Trash2, ChevronDown, ChevronUp,
@@ -7,13 +7,20 @@ import {
 } from 'lucide-react'
 import * as api from '@/api/client'
 import { useAuth } from '@/hooks/useAuth'
-import type { Candidate, GraphConnection, KBConfig, ParsedFile, SessionConfig } from '@/types'
+import type { Candidate, GraphConnection, KBConfig, ParsedFile, SelfServiceLimits, SessionConfig } from '@/types'
 import { DEFAULT_GRAPH, DEFAULT_KB } from '@/types'
 import { CandidateCard } from '@/components/CandidateCard'
 import { AutoAnnotateModal } from '@/components/AutoAnnotateModal'
 import { MetricsModal } from '@/components/MetricsModal'
 import { GraphStatsModal } from '@/components/GraphStatsModal'
 import { Activity, Share2 } from 'lucide-react'
+import { SelfServiceForm } from '@/components/SelfServiceForm'
+import type { TestState } from '@/components/SelfServiceForm'
+import { NO_ERRORS, mapSaveError, testMessage } from '@/lib/formErrors'
+import type { FieldErrors, FormErrors } from '@/lib/formErrors'
+
+/** A self-service session is stored as `u<owner id>-<name>`; its owner sees the name they typed. */
+const ownName = (name: string) => name.replace(/^u\d+-/, '')
 
 export function Configure() {
   const { sessionName } = useParams<{ sessionName?: string }>()
@@ -21,6 +28,10 @@ export function Configure() {
   const qc = useQueryClient()
   const { auth, user, isAdmin } = useAuth()
   const isEdit = Boolean(sessionName)
+  // Anyone who is not an admin gets the reduced form (data, their own search server, graph
+  // and LLM). Same state as the admin form below; only what is drawn and sent differs.
+  const selfService = !isAdmin
+  const location = useLocation()
 
   // ── base fields ─────────────────────────────────────────────────────────
   const [name, setName] = useState('')
@@ -28,7 +39,9 @@ export function Configure() {
   const [parsed, setParsed] = useState<ParsedFile | null>(null)
   const [labelCol, setLabelCol] = useState('')
   const [infoCols, setInfoCols] = useState<string[]>([])
-  const [kbs, setKbs] = useState<KBConfig[]>([{ ...DEFAULT_KB }])
+  // A self-service form starts with no address (the admin default points at this machine).
+  const [kbs, setKbs] = useState<KBConfig[]>(
+    [selfService ? { ...DEFAULT_KB, endpoint_url: '', headers: '' } : { ...DEFAULT_KB }])
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
@@ -68,6 +81,24 @@ export function Configure() {
   const [reviewMode, setReviewMode] = useState(false)
   const [spotcheckPct, setSpotcheckPct] = useState(10)   // stored as a fraction
   const [debugShowGold, setDebugShowGold] = useState(false)
+  // reduced (self-service) form only
+  const [limits, setLimits] = useState<SelfServiceLimits | null>(null)
+  const [formErrors, setFormErrors] = useState<FormErrors>(NO_ERRORS)
+  const [tests, setTests] = useState<{ kb?: TestState; graph?: TestState }>({})
+  const [testing, setTesting] = useState(false)
+  const [testNotice, setTestNotice] = useState('')
+
+  // A session was created but its context zip was refused: handleSaveSelfService sends the
+  // owner to the new session's page with what the server said.
+  useEffect(() => {
+    const msg = (location.state as { contextError?: string } | null)?.contextError
+    if (msg) {
+      setFormErrors({
+        fields: { context: `Your session was created, but the context zip was not added. ${msg}` },
+        other: [],
+      })
+    }
+  }, [location.key])   // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     api.getDefaultPrompt().then(setDefaultPrompt).catch(() => {})
@@ -139,21 +170,30 @@ export function Configure() {
   async function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     if (!file) return
+    if (selfService && limits && file.size > limits.max_upload_mb * 1024 * 1024) {
+      // the same words the server uses, without sending the file first
+      setFormErrors({ fields: { file: `That file is over ${limits.max_upload_mb} MB. ` +
+        "Split it or remove columns you don't need." }, other: [] })
+      e.target.value = ''
+      return
+    }
     setUploading(true)
     try {
       const result = await api.parseFile(file)
       setParsed(result)
       setLabelCol(result.columns[0] ?? '')
       setInfoCols([])
+      if (selfService) setFormErrors(NO_ERRORS)
     } catch (err: any) {
-      setError(err.message)
+      if (selfService) setFormErrors(mapSaveError(err, 'file'))
+      else setError(err.message)
     } finally {
       setUploading(false)
     }
   }
 
   useEffect(() => {
-    api.getInfo().then(i => setHosted(i.hosted)).catch(() => {})
+    api.getInfo().then(i => { setHosted(i.hosted); setLimits(i.limits ?? null) }).catch(() => {})
   }, [])
 
   // ── KB helpers ───────────────────────────────────────────────────────────
@@ -164,6 +204,7 @@ export function Configure() {
 
   // ── save ─────────────────────────────────────────────────────────────────
   async function handleSave() {
+    if (selfService) return handleSaveSelfService()
     setError('')
     if (!name.trim()) { setError('Session name is required'); return }
     if (!auth && !annotator.trim()) { setError('Annotator name is required'); return }
@@ -252,17 +293,131 @@ export function Configure() {
   }
 
   async function handleDelete() {
-    if (!window.confirm(`Delete session "${sessionName}" and all its data? This cannot be undone.`)) return
+    const shown = selfService ? ownName(sessionName!) : sessionName
+    if (!window.confirm(`Delete session "${shown}" and all its data? This cannot be undone.`)) return
     setDeleting(true)
     setError('')
+    setFormErrors(NO_ERRORS)
     try {
       await api.deleteSession(sessionName!)
       qc.invalidateQueries({ queryKey: ['sessions'] })
       navigate('/')
     } catch (err: any) {
-      setError(err.message)
+      if (selfService) setFormErrors({ ...mapSaveError(err), heading: "Couldn't delete the session." })
+      else setError(err.message)
     } finally {
       setDeleting(false)
+    }
+  }
+
+  // ── the reduced form: save and test ──────────────────────────────────────
+
+  /** The reduced form's own checks, so the usual slips are named before a round trip.
+   *  The server checks everything again. */
+  function ownChecks(): FieldErrors {
+    const f: FieldErrors = {}
+    const kb = kbs[0]
+    if (!name.trim()) f.name = 'Enter a session name'
+    if (!isEdit && !parsed?.tmp_path) f.file = 'Upload a CSV or TSV file'
+    if (!labelCol) f.labelColumn = 'Choose the column with the entity names'
+    if (!kb?.name.trim()) f.kbName = 'Name your search server'
+    if (!kb?.endpoint_url.trim()) f.kbAddress = 'Add the address of your search server'
+    if (enableGraph && !g.uri.trim()) f.graphAddress = 'Add the address of your graph, or turn it off'
+    if (enableLlmRerank && !llmApiKey.trim() && !llmApiKeySet) f.llmKey = 'Add your API key to turn on re-ranking'
+    if (enableLlmRerank && llmProvider === 'openai' && !llmBaseUrl.trim())
+      f.llmBaseUrl = 'Add the Base URL of your OpenAI-compatible server'
+    return f
+  }
+
+  async function handleSaveSelfService() {
+    setFormErrors(NO_ERRORS)
+    setTestNotice('')
+    const fields = ownChecks()
+    if (Object.keys(fields).length) { setFormErrors({ fields, other: [] }); return }
+
+    // Only what a non-admin may set; the server clamps the body anyway.
+    const haveGraph = !!g.uri.trim()
+    const own = {
+      label_column: labelCol,
+      info_columns: infoCols,
+      doc_id_col: docIdCol || null,
+      kbs: kbs.map(k => ({ ...stripKbFlags(k), headers: k.headers.trim() || (isEdit ? '' : '{}') })),
+      enable_llm_rerank: enableLlmRerank,
+      llm_provider: llmProvider,
+      llm_base_url: llmBaseUrl.trim() || null,
+      llm_model: llmModel,
+      llm_api_key: llmApiKey || null,   // blank = keep the stored key (server-side)
+      enable_graph: enableGraph && haveGraph,
+      graph: haveGraph ? stripGraphFlags(g) : null,
+    }
+    setSaving(true)
+    let target = sessionName ?? ''
+    try {
+      if (isEdit) {
+        await api.updateOwnSession(sessionName!, own)
+        qc.invalidateQueries({ queryKey: ['session', sessionName] })
+      } else {
+        const created = await api.createSession({
+          session_name: name.trim(),
+          annotator: user?.name ?? '',
+          tmp_path: parsed!.tmp_path,
+          original_filename: parsed!.filename,
+          delimiter: parsed!.delimiter,
+          ...own,
+        })
+        target = created.session_name
+      }
+    } catch (err) {
+      setFormErrors(mapSaveError(err))
+      setSaving(false)
+      return
+    }
+    qc.invalidateQueries({ queryKey: ['sessions'] })
+    if (contextZip) {
+      try {
+        const r = await api.uploadContext(target, contextZip)
+        setContextMsg(`Uploaded ${r.files} context file(s).`)
+      } catch (err) {
+        const msg = mapSaveError(err, 'context')
+        setSaving(false)
+        if (isEdit) { setFormErrors(msg) } else {
+          // The session exists now: continue on its own page, where the zip can be sent again.
+          navigate(`/configure/${target}`, { state: { contextError: msg.fields.context ?? msg.other[0] } })
+        }
+        return
+      }
+    }
+    setSaving(false)
+    navigate(`/annotate/${target}`)
+  }
+
+  async function handleTestConnections() {
+    setTesting(true)
+    setTests({})
+    setTestNotice('')
+    setFormErrors(NO_ERRORS)
+    const out: { kb?: TestState; graph?: TestState } = {}
+    try {
+      const kb = kbs[0]
+      const sample = parsed?.preview?.[0]?.[labelCol] || 'test'
+      if (kb?.endpoint_url.trim()) {
+        const r = await api.testKB(stripKbFlags(kb), sample, isEdit ? sessionName : undefined)
+        out.kb = r.ok
+          ? { ok: true, msg: `Connected: ${r.candidates?.length ?? 0} candidates returned` }
+          : { ok: false, msg: testMessage('kb', r.error ?? 'The server did not answer') }
+      }
+      if (enableGraph && g.uri.trim()) {
+        const r = await api.testGraph(stripGraphFlags(g), isEdit ? sessionName : undefined)
+        out.graph = r.ok
+          ? { ok: true, msg: `Connected: ${r.nodes ?? 0} nodes` }
+          : { ok: false, msg: testMessage('graph', r.error ?? 'The server did not answer') }
+      }
+    } catch (err) {
+      // 429 (too many tests), 403, 404 or a failed call: one message, whatever was tested before it stays
+      setTestNotice(mapSaveError(err).other[0] ?? 'Something went wrong. Try again.')
+    } finally {
+      setTests(out)
+      setTesting(false)
     }
   }
 
@@ -271,6 +426,63 @@ export function Configure() {
   }
 
   const columns = parsed?.columns ?? (existingCfg ? [] : [])
+
+  if (selfService) {
+    const own = existingCfg ? [existingCfg.label_column, ...existingCfg.info_columns] : []
+    return (
+      <SelfServiceForm
+        isEdit={isEdit}
+        title={isEdit ? `Edit — ${ownName(sessionName!)}` : 'New session'}
+        limits={limits}
+        errors={formErrors}
+        name={isEdit ? ownName(name) : name}
+        onName={setName}
+        parsed={parsed}
+        uploading={uploading}
+        fileRef={fileRef}
+        onFile={handleFile}
+        columns={columns.length ? columns : own}
+        labelCol={labelCol}
+        onLabelCol={setLabelCol}
+        docIdCol={docIdCol}
+        onDocIdCol={setDocIdCol}
+        infoCols={infoCols}
+        onInfoCols={setInfoCols}
+        contextZip={contextZip}
+        onContextZip={f => { setContextZip(f); setContextMsg('') }}
+        contextMsg={contextMsg}
+        kb={kbs[0] ?? { ...DEFAULT_KB, endpoint_url: '', headers: '' }}
+        onKb={patch => updateKB(0, patch)}
+        enableGraph={enableGraph}
+        onEnableGraph={setEnableGraph}
+        graph={g}
+        onGraph={setG}
+        enableLlm={enableLlmRerank}
+        onEnableLlm={setEnableLlmRerank}
+        llmProvider={llmProvider}
+        onLlmProvider={p => {
+          setLlmProvider(p)
+          if (p === 'anthropic') { setLlmModel('claude-haiku-4-5'); setLlmBaseUrl('') }
+          else setLlmModel('gpt-4o-mini')
+        }}
+        llmBaseUrl={llmBaseUrl}
+        onLlmBaseUrl={setLlmBaseUrl}
+        llmModel={llmModel}
+        onLlmModel={setLlmModel}
+        llmApiKey={llmApiKey}
+        onLlmApiKey={setLlmApiKey}
+        llmApiKeySet={llmApiKeySet}
+        tests={tests}
+        testNotice={testNotice}
+        testing={testing}
+        onTest={handleTestConnections}
+        saving={saving}
+        onSave={handleSave}
+        deleting={deleting}
+        onDelete={handleDelete}
+      />
+    )
+  }
 
   return (
     <div className="max-w-3xl mx-auto px-6 py-10 space-y-8">

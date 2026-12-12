@@ -290,8 +290,23 @@ function SessionEditor({ user, sessions, saving, onSave }: {
   )
 }
 
+/** Shown only while open sign-up is on (a failed or "off" reply shows nothing). */
+function SignupBanner() {
+  const signup = useQuery({ queryKey: ['admin', 'signup'], queryFn: api.getSignup })
+  if (!signup.data?.open_signup) return null
+  const { accounts, max_accounts, signup_sessions } = signup.data
+  return (
+    <div className="card p-4 mb-6 text-sm text-gray-700 bg-brand-50 border-brand-200" role="status">
+      Open sign-up is on · {accounts} of {max_accounts} accounts · new accounts join:{' '}
+      {signup_sessions.length ? signup_sessions.join(', ') : 'no sessions'}
+    </div>
+  )
+}
+
 function UsersTable({ sessions }: { sessions: string[] }) {
   const qc = useQueryClient()
+  // The per-person cap, for "1 of 3" in the Own sessions column.
+  const maxOwn = useQuery({ queryKey: ['info'], queryFn: api.getInfo, select: i => i.limits?.max_sessions })
   const users = useQuery({ queryKey: ['admin', 'users'], queryFn: api.listUsers })
   const [errors, setErrors] = useState<Record<number, string>>({})
   const setError = (id: number, msg: string) => setErrors(prev => ({ ...prev, [id]: msg }))
@@ -330,6 +345,7 @@ function UsersTable({ sessions }: { sessions: string[] }) {
                 <th className="px-3 py-2 font-medium">Role</th>
                 <th className="px-3 py-2 font-medium">Active</th>
                 <th className="px-3 py-2 font-medium">Sessions</th>
+                <th className="px-3 py-2 font-medium">Own sessions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
@@ -372,6 +388,11 @@ function UsersTable({ sessions }: { sessions: string[] }) {
                         onSave={names => memberships.mutateAsync({ id: u.id, names })}
                       />
                     </td>
+                    <td className="px-3 py-2 text-gray-600 whitespace-nowrap">
+                      {u.role === 'admin' || maxOwn.data == null
+                        ? (u.owned_sessions || '-')
+                        : `${u.owned_sessions} of ${maxOwn.data}`}
+                    </td>
                   </tr>
                 )
               })}
@@ -395,6 +416,7 @@ export function Users() {
           Could not load sessions for the pickers: {errorText(sessions.error)}
         </div>
       )}
+      <SignupBanner />
       <InviteForm sessions={sessions.data ?? []} revocations={revocations} />
       <InvitesTable onRevoked={() => setRevocations(n => n + 1)} />
       <UsersTable sessions={sessions.data ?? []} />

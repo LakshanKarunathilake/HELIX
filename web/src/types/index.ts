@@ -303,6 +303,17 @@ export interface AdminUser {
   role: Role
   active: boolean
   session_names: string[]
+  /** How many self-service sessions they own (counted against the per-person cap). */
+  owned_sessions: number
+}
+
+/** `GET /admin/signup`: the open sign-up setting and how full the account cap is. */
+export interface SignupStatus {
+  open_signup: boolean
+  accounts: number
+  max_accounts: number
+  /** The sessions a new account joins. */
+  signup_sessions: string[]
 }
 
 export type InviteStatus = 'pending' | 'accepted' | 'revoked'
