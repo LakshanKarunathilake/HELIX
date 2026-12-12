@@ -384,7 +384,7 @@ function UsersTable({ sessions }: { sessions: string[] }) {
 }
 
 export function Users() {
-  const sessions = useQuery({ queryKey: ['sessions'], queryFn: api.getSessions })
+  const sessions = useQuery({ queryKey: ['sessions'], queryFn: api.getSessions, select: r => r.sessions })
   const [revocations, setRevocations] = useState(0)
 
   return (

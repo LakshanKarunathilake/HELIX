@@ -1,4 +1,4 @@
-import type { AdminUser, Adjudication, AgreementData, BulkResult, AppInfo, Candidate, DocumentMentions, FeedbackOptions, GraphConnection, GraphData, Invite, InviteCreated, KBConfig, LLMRerank, PanelName, ParsedFile, Progress, Reflection, ReviewData, ReviewRowContext, ReviewSummary, Role, RowData, SessionConfig, User } from '@/types'
+import type { AdminUser, Adjudication, AgreementData, BulkResult, AppInfo, Candidate, DocumentMentions, FeedbackOptions, GraphConnection, GraphData, Invite, InviteCreated, KBConfig, LLMRerank, PanelName, ParsedFile, Progress, Reflection, ReviewData, ReviewRowContext, ReviewSummary, Role, RowData, SessionConfig, SessionList, User } from '@/types'
 
 const BASE = '/api'
 
@@ -117,8 +117,7 @@ export const finalExportUrl = (name: string) => `${BASE}${sessionPath(name)}/exp
 
 // ── sessions ────────────────────────────────────────────────────────────────
 
-export const getSessions = () =>
-  req<{ sessions: string[] }>('/sessions').then(r => r.sessions)
+export const getSessions = () => req<SessionList>('/sessions')
 
 export const getInfo = () => req<AppInfo>('/info')
 

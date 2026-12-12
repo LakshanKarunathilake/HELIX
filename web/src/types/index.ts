@@ -333,6 +333,28 @@ export interface AppInfo {
   firebase: FirebaseWebConfig | null
   /** The data source attribution to show on every page; null when none is configured. */
   notice: string | null
+  /** True when any verified Google account may sign in and create its own sessions. */
+  open_signup: boolean
+  /** What a self-service session may hold (the server's limits, for the screens to quote). */
+  limits: SelfServiceLimits
+}
+
+export interface SelfServiceLimits {
+  max_sessions: number
+  max_upload_mb: number
+  max_rows: number
+  max_context_mb: number
+}
+
+/** `GET /sessions`. With auth off only `sessions` is sent. */
+export interface SessionList {
+  sessions: string[]
+  /** The sessions the caller owns (self-service). Missing with auth off: treat as none. */
+  owned?: string[]
+  /** Own-session count against the cap; `null` for admins, missing with auth off. */
+  quota?: { used: number; max: number } | null
+  /** Admins only: session name to the owner's email. */
+  owners?: Record<string, string>
 }
 
 // ── review (reviewer / admin) ─────────────────────────────────────────────────

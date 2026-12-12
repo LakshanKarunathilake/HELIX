@@ -3,12 +3,15 @@ import { Navigate, useLocation } from 'react-router-dom'
 import type { Location } from 'react-router-dom'
 import { Loader2 } from 'lucide-react'
 import { HelixLogo } from '@/components/HelixLogo'
+import { useQuery } from '@tanstack/react-query'
+import { getInfo } from '@/api/client'
 import { AuthSpinner, useAuth } from '@/hooks/useAuth'
 
 export function Login() {
   const { auth, user, loading, error, signInReady, prepareSignIn, signInWithGoogle } = useAuth()
   const location = useLocation()
   const [busy, setBusy] = useState(false)
+  const { data: info } = useQuery({ queryKey: ['info'], queryFn: getInfo, staleTime: Infinity })
 
   // Load Firebase now so the click can open the popup without awaiting anything first.
   useEffect(() => {
@@ -41,6 +44,9 @@ export function Login() {
           {(busy || !signInReady) && <Loader2 className="w-4 h-4 animate-spin" />}
           {signInReady ? 'Sign in with Google' : 'Preparing sign-in…'}
         </button>
+        {info?.open_signup && (
+          <p className="text-xs text-gray-500">New here? Signing in with Google creates your account.</p>
+        )}
         {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
       </div>
     </div>

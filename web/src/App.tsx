@@ -13,6 +13,11 @@ const adminOnly = (page: JSX.Element) => (
   <RequireRole roles={['admin']} fallback={<Navigate to="/" replace />}>{page}</RequireRole>
 )
 
+/** Configure: admins, and annotators (who may only reach their own sessions; the server decides). */
+const creatorOrOwner = (page: JSX.Element) => (
+  <RequireRole roles={['admin', 'annotator']} fallback={<Navigate to="/" replace />}>{page}</RequireRole>
+)
+
 /** The annotation page, except for a signed-in reviewer, who cannot annotate and is
  *  sent to the session's review instead. With auth off it is always the page. */
 function AnnotateRoute() {
@@ -38,8 +43,8 @@ export default function App() {
               <Route path="/login" element={<Login />} />
               <Route element={<RequireAuth />}>
                 <Route path="/" element={<Home />} />
-                <Route path="/configure" element={adminOnly(<Configure />)} />
-                <Route path="/configure/:sessionName" element={adminOnly(<Configure />)} />
+                <Route path="/configure" element={creatorOrOwner(<Configure />)} />
+                <Route path="/configure/:sessionName" element={creatorOrOwner(<Configure />)} />
                 <Route path="/admin/users" element={adminOnly(<Users />)} />
                 <Route path="/annotate/:sessionName" element={<AnnotateRoute />} />
                 <Route
