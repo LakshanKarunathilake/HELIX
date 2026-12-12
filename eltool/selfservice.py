@@ -6,6 +6,7 @@ default.
 """
 from __future__ import annotations
 
+import copy
 import os
 import re
 from dataclasses import dataclass
@@ -79,3 +80,72 @@ def session_name_for(owner_id: int, display: str) -> str:
 def display_name(name: str) -> str:
     """``name`` without its leading ``u<digits>-`` (the owner's view of the name)."""
     return _PREFIX.sub("", name, count=1)
+
+
+# ── the field allow-list (§5.5) ─────────────────────────────────────────────
+# What a non-admin may set on a session. Everything else in a request body is
+# ignored. This is a list of what is allowed, never a list of what is refused,
+# so a field added to the config later stays admin-only until it is listed here.
+
+ALLOWED_FIELDS = (
+    # data
+    "delimiter", "label_column", "info_columns", "doc_id_col", "span_col",
+    "entity_type_col",
+    # behaviour
+    "auto_select_secs", "score_tie_threshold", "enable_auto_select",
+    # graph
+    "enable_graph", "graph", "graph_pin_threshold", "graph_switch_margin",
+    # LLM
+    "enable_llm_rerank", "llm_provider", "llm_base_url", "llm_model",
+    "llm_top_n", "llm_prompt", "llm_api_key",
+)
+
+KB_FIELDS = (
+    "name", "endpoint_url", "method", "top_k", "request_template",
+    "response_path", "id_field", "label_field", "score_field", "headers",
+    "enable_dense", "enable_lexical",
+)
+
+# The Neo4j connection and its schema mapping (the whole of ``GraphConnection``).
+GRAPH_FIELDS = (
+    "uri", "user", "password", "database", "node_label", "id_prop",
+    "rel_type", "rel_prop", "name_prop", "rel_include", "rel_exclude",
+)
+
+# Set by the server whatever the request says (``annotator`` is added per call).
+FORCED_VALUES = {
+    "study_condition": "",
+    "review_mode": False,
+    "collect_feedback": False,
+    "debug_show_gold": False,
+    "llm_cache_only": False,
+    "context_folder": None,
+}
+
+
+def _pick(source: dict, fields: tuple[str, ...]) -> dict:
+    return {k: copy.deepcopy(source[k]) for k in fields if k in source}
+
+
+def clamp_for_self_service(body: dict, *, owner_name: str) -> dict:
+    """The safe subset of ``body`` a non-admin may set, plus the forced values.
+
+    Pure: ``body`` is not changed and the result shares nothing with it. Each KB
+    and the graph connection are filtered the same way as the top level. Raises
+    ``ValueError`` when no search server is given.
+    """
+    body = body if isinstance(body, dict) else {}
+    kbs = body.get("kbs")
+    kbs = [_pick(k, KB_FIELDS) for k in kbs if isinstance(k, dict)] \
+        if isinstance(kbs, list) else []
+    if not kbs:
+        raise ValueError("Add your own search server")
+
+    out = _pick(body, ALLOWED_FIELDS)
+    if "graph" in out:
+        graph = body["graph"]
+        out["graph"] = _pick(graph, GRAPH_FIELDS) if isinstance(graph, dict) else None
+    out["kbs"] = kbs
+    out.update(FORCED_VALUES)
+    out["annotator"] = owner_name
+    return out
