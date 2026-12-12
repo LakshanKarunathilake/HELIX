@@ -70,7 +70,14 @@ DEFAULT_SYSTEM_PROMPT = (
 
 
 class LLMRerankError(RuntimeError):
-    """Raised when re-ranking cannot be completed; callers fall back to retrieval top-1."""
+    """Raised when re-ranking cannot be completed; callers fall back to retrieval top-1.
+
+    ``public``: the text was written by this code (no SDK, library or remote
+    server text in it), so it may be shown to a self-service owner as is."""
+
+    def __init__(self, *args, public: bool = False):
+        super().__init__(*args)
+        self.public = public
 
 
 # ── reply size cap (self-service sessions) ───────────────────────────────────
@@ -319,6 +326,13 @@ class LLMReranker:
         # The Anthropic client is never given a session's base URL.
         return os.environ.get("ANTHROPIC_API_KEY")
 
+    def close(self) -> None:
+        """Close the SDK client and its connection pool, if one was made."""
+        client, self._client = self._client, None
+        close = getattr(client, "close", None)
+        if close is not None:
+            close()
+
     # ── public API ───────────────────────────────────────────────────────────
     def rank(
         self,
@@ -328,7 +342,7 @@ class LLMReranker:
     ) -> RerankResult:
         cands = [_candidate_dict(c) for c in candidates][: self.top_n]
         if not cands:
-            raise LLMRerankError("No candidates to re-rank.")
+            raise LLMRerankError("No candidates to re-rank.", public=True)
         if not self.allow_server_key:
             self._check_ready()     # before the cache: re-ranking needs the session's key
 
@@ -351,15 +365,15 @@ class LLMReranker:
         if self.provider == "openai" and not self.base_url:
             raise LLMRerankError(
                 "Set a Base URL for the OpenAI-compatible provider (a blank one is "
-                "not sent anywhere)."
+                "not sent anywhere).", public=True
             )
         if not self._api_key and not self.allow_server_key:
-            raise LLMRerankError("Add your API key to turn on re-ranking")
+            raise LLMRerankError("Add your API key to turn on re-ranking", public=True)
         if not self._api_key:
             raise LLMRerankError(
                 f"No API key for provider '{self.provider}' — enter a per-session key. "
                 f"The server's own key is used only with ANTHROPIC_API_KEY, or for the "
-                f"one Base URL in HELIX_LLM_ENV_KEY_BASE_URL."
+                f"one Base URL in HELIX_LLM_ENV_KEY_BASE_URL.", public=True
             )
 
     def _client_lazy(self):
@@ -402,7 +416,7 @@ class LLMReranker:
         try:
             transport = _base_transport()
         except UnsafeURLError as e:     # pinning unavailable: no call is made
-            raise LLMRerankError(str(e)) from e
+            raise LLMRerankError(str(e), public=True) from e
         return pinning.pinned_httpx_client(
             self.base_url, self.timeout,
             transport=_CappedTransport(transport, limits.max_response_bytes),
@@ -469,7 +483,8 @@ class LLMReranker:
                 # make an admin session's model look busy (nor the reverse)
                 slots = limits.self_llm_semaphore() if self.policy.strict else _LLM_SLOTS
                 if not slots.acquire(timeout=LLM_QUEUE_SECONDS):
-                    raise LLMRerankError("The model is busy with other requests — try again shortly.")
+                    raise LLMRerankError("The model is busy with other requests — try again shortly.",
+                                        public=True)
                 try:
                     if not self.policy.strict:
                         return self._send_request(user_text, schema, tool_name)
@@ -479,16 +494,16 @@ class LLMReranker:
                             return self._send_request(user_text, schema, tool_name)
                         except Exception as e:
                             if dl.passed():
-                                raise LLMRerankError(limits.TOO_SLOW) from e
+                                raise LLMRerankError(limits.TOO_SLOW, public=True) from e
                             raise
                 finally:
                     slots.release()
         except limits.LimitExceeded as e:
-            raise LLMRerankError(str(e)) from e
+            raise LLMRerankError(str(e), public=True) from e
         except LLMRerankError as e:
             refused = _refusal(e)
             if refused is not None:
-                raise LLMRerankError(str(refused)) from e
+                raise LLMRerankError(str(refused), public=True) from e
             raise
 
     def _send_request(self, user_text, schema, tool_name) -> dict[str, Any]:
@@ -516,7 +531,7 @@ class LLMReranker:
             raise LLMRerankError(f"LLM request failed: {e}") from e
         block = next((b for b in resp.content if getattr(b, "type", None) == "tool_use"), None)
         if block is None:
-            raise LLMRerankError("Model did not return a tool_use block.")
+            raise LLMRerankError("Model did not return a tool_use block.", public=True)
         return dict(block.input or {})
 
     def _request_openai(self, user_text, schema, tool_name) -> dict[str, Any]:
@@ -541,7 +556,7 @@ class LLMReranker:
             raise LLMRerankError(f"LLM request failed: {e}") from e
         calls = getattr(resp.choices[0].message, "tool_calls", None) or []
         if not calls:
-            raise LLMRerankError("Model did not return a function call.")
+            raise LLMRerankError("Model did not return a function call.", public=True)
         try:
             return json.loads(calls[0].function.arguments or "{}")
         except (TypeError, ValueError) as e:
@@ -553,7 +568,7 @@ class LLMReranker:
             if hit is not None:
                 return hit, True
         if self.cache_only:
-            raise LLMRerankError("cache miss (cache_only)")
+            raise LLMRerankError("cache miss (cache_only)", public=True)
         value = call()
         if self.use_cache:
             self._cache_write(key, value)

@@ -1336,16 +1336,19 @@ def lookup_entity(name: str, kb_name: str, entity_id: str, user=Depends(session_
     if not eid:
         raise HTTPException(400, "Empty entity id")
 
+    policy = policy_for(name)
     try:
-        ent = fetch_entity(kb, eid, **_strict_kw(policy_for(name)))
+        ent = fetch_entity(kb, eid, **_strict_kw(policy))
     except limits.LimitExceeded as exc:
         raise HTTPException(429, str(exc))
     except UnsafeURLError as exc:
         raise HTTPException(400, str(exc))
     except requests.RequestException as exc:
-        raise HTTPException(502, f"KB unreachable: {exc}")
+        raise HTTPException(502, _call_error(exc, user, policy, GENERIC_KB_CALL_ERROR,
+                                             f"KB unreachable: {exc}"))
     except ValueError as exc:
-        raise HTTPException(502, f"KB error: {exc}")
+        raise HTTPException(502, _call_error(exc, user, policy, GENERIC_KB_CALL_ERROR,
+                                             f"KB error: {exc}"))
 
     if ent is None:
         return {"found": False, "id": eid,
@@ -1464,8 +1467,12 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
 
 
 # Reranker instances are reused across requests (keeps the Anthropic client +
-# prompt cache warm). Keyed by every constructor argument.
+# prompt cache warm). Keyed by every constructor argument; least recently used
+# first (a dict keeps insertion order: a hit is moved to the end), at most
+# RERANKER_CACHE_SIZE of them (an evicted one's client is closed).
+RERANKER_CACHE_SIZE = 64
 _RERANKERS: dict[tuple, LLMReranker] = {}
+_RERANKERS_LOCK = threading.Lock()
 
 
 def _get_reranker(model: str, top_n: int, prompt: str | None, api_key: str | None,
@@ -1477,19 +1484,32 @@ def _get_reranker(model: str, top_n: int, prompt: str | None, api_key: str | Non
         try:
             check_outbound_url(base_url, strict=policy.strict)  # kept as typed: the key rule compares it
         except UnsafeURLError as e:
-            raise LLMRerankError(f"llm_base_url: {e}") from e
+            raise LLMRerankError(f"llm_base_url: {e}", public=True) from e
     allow_server_key = not policy.strict     # self-service: the session's own key only
     # the policy is in the key: a self-service reranker counts its calls against
     # its own owner, and is never an admin one
     key = (provider, base_url or "", model, top_n, prompt or "", api_key or "", cache_only,
            allow_server_key, policy)
-    if key not in _RERANKERS:
-        _RERANKERS[key] = LLMReranker(
-            model=model, top_n=top_n, system_prompt=prompt, api_key=api_key or None,
-            provider=provider, base_url=base_url or None, cache_only=cache_only,
-            allow_server_key=allow_server_key, policy=policy,
-        )
-    return _RERANKERS[key]
+    evicted: list[LLMReranker] = []
+    with _RERANKERS_LOCK:
+        reranker = _RERANKERS.pop(key, None)
+        if reranker is not None:
+            _RERANKERS[key] = reranker          # now the most recently used
+        else:
+            reranker = LLMReranker(
+                model=model, top_n=top_n, system_prompt=prompt, api_key=api_key or None,
+                provider=provider, base_url=base_url or None, cache_only=cache_only,
+                allow_server_key=allow_server_key, policy=policy,
+            )
+            _RERANKERS[key] = reranker
+            while len(_RERANKERS) > RERANKER_CACHE_SIZE:
+                evicted.append(_RERANKERS.pop(next(iter(_RERANKERS))))
+    for old in evicted:
+        try:
+            old.close()
+        except Exception:  # pragma: no cover
+            pass
+    return reranker
 
 
 def _fuse_candidates(dense, lexical):
@@ -1516,7 +1536,8 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
   _require_session_name(name)
   with metrics.timer("candidates", name, kb=req.kb_name, mlen=len(req.label or "")):
     cfg = _load_cfg(name)
-    pkw = _strict_kw(policy_for(name))
+    policy = policy_for(name)
+    pkw = _strict_kw(policy)
     kb_cfg = next((k for k in cfg.kbs if k.name == req.kb_name), None)
     if not kb_cfg:
         raise HTTPException(404, f"KB '{req.kb_name}' not found")
@@ -1540,7 +1561,8 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
             retrieval_errors["dense"] = kb_error
         except Exception as e:
             logger.warning("Dense search failed for KB '%s': %s", req.kb_name, e)
-            retrieval_errors["dense"] = str(e) or type(e).__name__
+            retrieval_errors["dense"] = _call_error(e, user, policy, GENERIC_KB_CALL_ERROR,
+                                                    str(e) or type(e).__name__)
 
     if req.enable_lexical:
         try:
@@ -1553,7 +1575,8 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
             retrieval_errors["lexical"] = kb_error
         except Exception as e:
             msg = str(e)
-            retrieval_errors["lexical"] = msg or type(e).__name__
+            retrieval_errors["lexical"] = _call_error(e, user, policy, GENERIC_KB_CALL_ERROR,
+                                                      msg or type(e).__name__)
             if "503" in msg or "lexical index not initialised" in msg.lower():
                 logger.warning(
                     "Lexical search is disabled on the KB server for KB '%s' — "
@@ -1581,7 +1604,7 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
             except LLMRerankError as e:
                 # Graceful degradation — annotator still sees retrieval results.
                 logger.warning("LLM re-rank failed for KB '%s': %s", req.kb_name, e)
-                llm = {"error": str(e)}
+                llm = {"error": _call_error(e, user, policy, GENERIC_LLM_CALL_ERROR, str(e))}
 
     return {
         "dense_candidates":   _serialize_candidates(dense_cands),
@@ -1609,30 +1632,53 @@ GENERIC_KB_TEST_ERROR = ("Couldn't connect to your search server. "
                          "Check the address and the authorization header.")
 GENERIC_GRAPH_TEST_ERROR = "Couldn't connect to your graph. Check the address, user and password."
 
+# What a non-admin sees when a self-service session's KB, graph or LLM call fails
+# while annotating, in a way the code did not design.
+GENERIC_KB_CALL_ERROR = ("Your search server did not answer as expected. Check that it is "
+                         "running, its address and the authorization header.")
+GENERIC_GRAPH_CALL_ERROR = ("Your graph did not answer as expected. Check that it is running, "
+                            "its address, user and password.")
+GENERIC_LLM_CALL_ERROR = "Re-ranking with your LLM failed. Check its address, model and API key."
+
 # KB client messages the code builds itself (no library or remote-server text in them).
-_DESIGNED_KB_PREFIXES = (limits.TOO_LARGE, "KB redirected to", "Expected a list at response_path",
-                         "request_template did not render")
+_DESIGNED_KB_PREFIXES = (limits.TOO_LARGE, limits.TOO_SLOW, "KB redirected to",
+                         "Expected a list at response_path", "request_template did not render")
 
 
-def _test_error(e: Exception, user: userdb.User | None, generic: str) -> str:
-    """The ``error`` text of a failed connection test.
+def _test_error(e: Exception, user: userdb.User | None, generic: str,
+                what: str = "Connection test") -> str:
+    """The ``error`` text of a failed connection test (or, through
+    ``_call_error``, of a self-service session's failed call).
 
     An admin (or auth off) gets ``str(e)`` as always. Anyone else gets it only
     for the messages this code designed (address refusals, limits, "could not
-    verify", the KB client's own checks); any other exception (a library's or the
-    remote server's text) becomes ``generic``, and only its type is logged."""
+    verify", the KB client's own checks, the re-ranker's own messages); any
+    other exception (a library's or the remote server's text) becomes
+    ``generic``, and only its type is logged."""
     if user is None or user.role == "admin":
         return str(e)
     text = str(e)
     designed = (
         isinstance(e, (UnsafeURLError, limits.LimitExceeded))
         or (isinstance(e, GraphError) and not isinstance(e, GraphDriverError))
+        or (isinstance(e, LLMRerankError) and getattr(e, "public", False))
         or (isinstance(e, ValueError) and text.startswith(_DESIGNED_KB_PREFIXES))
     )
     if designed:
         return text
-    logger.warning("Connection test failed for user %s (%s)", user.id, type(e).__name__)
+    logger.warning("%s failed for user %s (%s)", what, user.id, type(e).__name__)
     return generic
+
+
+def _call_error(e: Exception, user: userdb.User | None, policy: OutboundPolicy,
+                generic: str, shown: str) -> str:
+    """The error text of a failed KB, graph or LLM call while annotating.
+
+    A self-service session and a non-admin caller: ``_test_error`` (designed
+    messages only, else ``generic``). Otherwise ``shown``, the text given today."""
+    if policy.strict and user is not None and user.role != "admin":
+        return _test_error(e, user, generic, what="A self-service call")
+    return shown
 
 
 @app.post("/api/graph/test")
@@ -1669,12 +1715,14 @@ def graph_candidates(name: str, req: GraphCandidateRequest, user=Depends(session
     if not cfg.enable_graph:
         return {"nodes": [], "edges": [], "enabled": False}
     try:
-        gc = resolve_graph_client(cfg, _GRAPH_POOL, **_strict_kw(policy_for(name)))
+        policy = policy_for(name)
+        gc = resolve_graph_client(cfg, _GRAPH_POOL, **_strict_kw(policy))
         result = gc.candidate_graph(req.ids, req.neighbor_limit)
         return {**result.to_dict(), "enabled": True}
     except (GraphError, limits.LimitExceeded) as e:
         logger.warning("Graph candidate query failed: %s", e)
-        return {"nodes": [], "edges": [], "enabled": True, "error": str(e)}
+        return {"nodes": [], "edges": [], "enabled": True,
+                "error": _call_error(e, user, policy, GENERIC_GRAPH_CALL_ERROR, str(e))}
 
 
 class GraphDocumentRequest(BaseModel):
@@ -1689,12 +1737,14 @@ def graph_document(name: str, req: GraphDocumentRequest, user=Depends(session_ac
     if not cfg.enable_graph:
         return {"nodes": [], "edges": [], "enabled": False}
     try:
-        gc = resolve_graph_client(cfg, _GRAPH_POOL, **_strict_kw(policy_for(name)))
+        policy = policy_for(name)
+        gc = resolve_graph_client(cfg, _GRAPH_POOL, **_strict_kw(policy))
         result = gc.document_graph(req.cuis)
         return {**result.to_dict(), "enabled": True}
     except (GraphError, limits.LimitExceeded) as e:
         logger.warning("Graph document query failed: %s", e)
-        return {"nodes": [], "edges": [], "enabled": True, "error": str(e)}
+        return {"nodes": [], "edges": [], "enabled": True,
+                "error": _call_error(e, user, policy, GENERIC_GRAPH_CALL_ERROR, str(e))}
 
 
 class GraphOptimizeRequest(BaseModel):
@@ -1786,7 +1836,8 @@ def _graph_optimize(name: str, req: GraphOptimizeRequest, user):
     same = df.index[df[cfg.doc_id_col].astype(str).str.strip() == doc_id].tolist()
     out_df = load_output(_out(name, user), df, [k.name for k in cfg.kbs])
     fixed, saved = _saved_pins(out_df, same, kb_cfg.name)
-    pkw = _strict_kw(policy_for(name))
+    policy = policy_for(name)
+    pkw = _strict_kw(policy)
 
     # retrieve candidate IDs per unsaved mention (top-N, capped to the LLM/graph budget)
     top_n = max(5, cfg.llm_top_n)
@@ -1817,7 +1868,8 @@ def _graph_optimize(name: str, req: GraphOptimizeRequest, user):
         return {**result, "enabled": True, "doc_id": doc_id, "kb_name": req.kb_name}
     except GraphError as e:
         logger.warning("Graph optimise failed: %s", e)
-        return {"selections": {}, "enabled": True, "error": str(e)}
+        return {"selections": {}, "enabled": True,
+                "error": _call_error(e, user, policy, GENERIC_GRAPH_CALL_ERROR, str(e))}
 
 
 @app.post("/api/sessions/{name}/graph/optimize-all")
@@ -1853,11 +1905,13 @@ def _graph_optimize_all(name: str, skip_annotated: bool, user):
     docs_done = 0
     edges_before_total = edges_after_total = 0
 
-    pkw = _strict_kw(policy_for(name))
+    policy = policy_for(name)
+    pkw = _strict_kw(policy)
     try:
         gc = resolve_graph_client(cfg, _GRAPH_POOL, **pkw)
     except GraphError as e:
-        return {"enabled": True, "error": str(e)}
+        return {"enabled": True,
+                "error": _call_error(e, user, policy, GENERIC_GRAPH_CALL_ERROR, str(e))}
 
     # Retrieval and graph queries are slow, so they run without the write lock,
     # against a snapshot of the layer. Saves made meanwhile are checked for below.
@@ -1892,7 +1946,8 @@ def _graph_optimize_all(name: str, skip_annotated: bool, user):
             res = gc.optimize_selection(mention_candidates, fixed=fixed, pin_threshold=cfg.graph_pin_threshold,
                                         switch_margin=cfg.graph_switch_margin, labels=labels)
         except GraphError as e:
-            return {"enabled": True, "error": str(e), "documents": docs_done}
+            return {"enabled": True, "documents": docs_done,
+                    "error": _call_error(e, user, policy, GENERIC_GRAPH_CALL_ERROR, str(e))}
         metrics.record_graph(
             name, doc=str(doc_id), mentions=len(mention_candidates),
             nodes=res.get("nodes_queried", 0), edges=res.get("edges_found", 0),
