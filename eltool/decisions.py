@@ -119,7 +119,7 @@ def only_user_logged(session_name: str, user_id: int) -> bool:
         conn.close()
 
 
-def delete_history(session_name: str, *, only_user: int | None = None) -> None:
+def delete_history(session_name: str, *, only_user: int) -> None:
     """Delete every decision and adjudication of one session, in one transaction.
 
     The log is otherwise append-only: it is the record of other people's work,
@@ -128,15 +128,18 @@ def delete_history(session_name: str, *, only_user: int | None = None) -> None:
     (the caller checks ``only_user_logged`` first): the rows are then the owner's
     own and go with the session (spec §5.8). It touches no other session's rows.
 
-    With ``only_user`` the check is made again inside the transaction (an
-    adjudication is not written under the API's write lock), and ``ValueError``
-    is raised, with nothing deleted, if someone else's row has appeared.
+    ``only_user`` (required, never ``None``) is the owner: the check is made
+    again inside the transaction (an adjudication is not written under the
+    API's write lock), and ``ValueError`` is raised, with nothing deleted, if
+    anyone else has a row in the session.
     """
+    if only_user is None:
+        raise TypeError("delete_history needs the user whose history it is (only_user)")
     conn = userdb.connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
         with conn:
-            if only_user is not None and _others_logged(conn, session_name, only_user):
+            if _others_logged(conn, session_name, only_user):
                 raise ValueError("Someone else has logged work in this session")
             conn.execute("DELETE FROM decisions WHERE session_name = ?", (session_name,))
             conn.execute("DELETE FROM adjudications WHERE session_name = ?", (session_name,))

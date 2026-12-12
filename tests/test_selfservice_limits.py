@@ -117,7 +117,7 @@ class _KB:
 
 
 @pytest.fixture
-def kb(monkeypatch, public_dns):
+def kb(monkeypatch, public_dns, pinned_seam):
     fake = _KB()
     monkeypatch.setattr("eltool.kb_client.requests.post", fake)
     monkeypatch.setattr("eltool.kb_client.requests.get", fake)

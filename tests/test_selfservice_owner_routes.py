@@ -137,9 +137,15 @@ class _KBResp:
     def json(self):
         return [{"id": "C1", "label": "lung", "score": 0.9}]
 
+    def iter_content(self, chunk_size=1, decode_unicode=False):
+        yield json.dumps(self.json()).encode()
+
+    def close(self):
+        pass
+
 
 @pytest.fixture
-def kb_calls(monkeypatch):
+def kb_calls(monkeypatch, pinned_seam):
     calls: list[dict] = []
 
     def fake(url, **k):
@@ -547,9 +553,11 @@ def test_only_user_logged_and_delete_history_are_narrow(owner, bob):
     decisions.add_adjudication("s1", 1, bob.id, {})
     assert not decisions.only_user_logged("s1", owner.id)
 
-    decisions.delete_history("s1")
-    assert not decisions.has_decisions("s1") and not decisions.has_adjudications("s1")
-    assert decisions.has_decisions("s2") and decisions.has_adjudications("s2")
+    with pytest.raises(ValueError):                             # bob's row is in s1
+        decisions.delete_history("s1", only_user=owner.id)
+    decisions.delete_history("s2", only_user=bob.id)
+    assert not decisions.has_decisions("s2") and not decisions.has_adjudications("s2")
+    assert decisions.has_decisions("s1") and decisions.has_adjudications("s1")
 
 
 def test_check_test_rate_sliding_window(monkeypatch, clock):

@@ -77,18 +77,15 @@ def _raise_on_redirect(resp) -> None:
 _CHUNK = 8192
 
 
-# The library's own functions, which a self-service call replaces with the
-# same request on a pinned session.
-_VERBS = {requests.api.get: "GET", requests.api.post: "POST"}
+# The text when a reply cannot be streamed (so its size cannot be capped).
+CANNOT_READ = "The reply from your server could not be read."
 
 
-def _open(method, url: str, stack: ExitStack, **kw):
+def _open(verb: str, url: str, stack: ExitStack, **kw):
     """Send a self-service request on a session pinned to checked addresses
-    (``pinning.pinned_requests_session``), kept open by ``stack``."""
-    verb = _VERBS.get(method)
-    if verb is None:
-        # Not the requests library: a stand-in a test put in its place.
-        return method(url, **kw)
+    (``pinning.pinned_requests_session``), kept open by ``stack``. There is no
+    other way: whatever stands in for ``requests.get``/``post`` is never used
+    for a self-service call (tests replace ``pinned_requests_session``)."""
     session = stack.enter_context(pinning.pinned_requests_session(url))
     return session.request(verb, url, **kw)
 
@@ -107,7 +104,7 @@ def _close(resp) -> None:
         close()
 
 
-def _send(method, url: str, policy: OutboundPolicy, **kw):
+def _send(verb: str, url: str, policy: OutboundPolicy, **kw):
     """Send one KB request and return ``(response, json body)``.
 
     Admin: exactly as before (the reply is read whole); a non-admin caller of
@@ -119,6 +116,7 @@ def _send(method, url: str, policy: OutboundPolicy, **kw):
     ``max_response_kb``.
     """
     if not policy.strict:
+        method = requests.post if verb == "POST" else requests.get
         with limits.outbound_call(policy):
             resp = method(url, **kw)
         return resp, None
@@ -126,7 +124,7 @@ def _send(method, url: str, policy: OutboundPolicy, **kw):
         # the deadline ends before the stack closes the reply and the session
         with pinning.deadline(_budget(kw)) as dl:
             try:
-                resp = _open(method, url, stack, stream=True, **kw)
+                resp = _open(verb, url, stack, stream=True, **kw)
                 stack.callback(_close, resp)
                 _raise_on_redirect(resp)
                 if resp.status_code == 404:
@@ -149,9 +147,8 @@ def _read_capped(resp, cap: int, dl: "pinning.CallDeadline | None" = None) -> An
     if announced > cap:
         raise ValueError(limits.TOO_LARGE)
     if not hasattr(resp, "iter_content"):
-        # Not a requests.Response (a test double standing in for requests):
-        # there is no stream to read. A real reply always takes the path below.
-        return resp.json()
+        # Not a streamed requests.Response: its size cannot be capped. Refused.
+        raise ValueError(CANNOT_READ)
     buf = bytearray()
     for chunk in resp.iter_content(chunk_size=_CHUNK):
         if dl is not None and dl.passed():
@@ -172,7 +169,7 @@ def fetch_entity(cfg: KBConfig, entity_id: str, timeout: float = 10.0,
     url = entity_url(check_outbound_url(cfg.endpoint_url, strict=policy.strict), entity_id)
     url = check_outbound_url(url, strict=policy.strict)
     resp, body = _send(
-        requests.get, url, policy,
+        "GET", url, policy,
         headers=json.loads(cfg.headers or "{}"),
         timeout=timeout,
         allow_redirects=False,
@@ -203,7 +200,7 @@ class KBClient:
         url = check_outbound_url(self.cfg.endpoint_url, strict=self.policy.strict)
         if self.cfg.method == "POST":
             resp, data = _send(
-                requests.post,
+                "POST",
                 url,
                 self.policy,
                 json=payload,
@@ -213,7 +210,7 @@ class KBClient:
             )
         else:
             resp, data = _send(
-                requests.get,
+                "GET",
                 url,
                 self.policy,
                 params=payload,

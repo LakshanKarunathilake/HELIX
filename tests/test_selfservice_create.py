@@ -460,6 +460,12 @@ class _KBResp:
         return [{"id": "C1", "label": "lung", "score": 0.9},
                 {"id": "C2", "label": "lung 2", "score": 0.9}]
 
+    def iter_content(self, chunk_size=1, decode_unicode=False):
+        yield json.dumps(self.json()).encode()
+
+    def close(self):
+        pass
+
 
 @pytest.mark.parametrize("path,body,kb", [
     ("graph/candidates", {"ids": ["C1", "C2"]}, None),
@@ -471,7 +477,7 @@ class _KBResp:
     ("auto-annotate", None, None),
 ])
 def test_owned_session_routes_apply_the_strict_policy(
-        owner, login_as, env, monkeypatch, caplog, path, body, kb):
+        owner, login_as, env, monkeypatch, caplog, path, body, kb, pinned_seam):
     monkeypatch.setenv("HELIX_HOSTED", "1")
     monkeypatch.setenv("HELIX_URL_ALLOWLIST", "kb:8765,localhost:7687")
     internal, public = [], []

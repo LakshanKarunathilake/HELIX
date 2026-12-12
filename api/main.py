@@ -51,6 +51,7 @@ from eltool.graph_client import GraphDriverError, GraphError, Neo4jGraphClient, 
 from eltool.graph_pool import GraphClientPool, resolve_graph_client
 from eltool.hosting import UnsafeURLError
 from eltool.secrets import fill_graph_secret, fill_kb_secret, mask_session, merge_secrets
+from eltool import kb_client
 from eltool.kb_client import KBClient, entity_url, fetch_entity
 from eltool.llm_reranker import LLMRerankError, LLMReranker
 from eltool.outbound import ADMIN, OutboundPolicy, policy_for
@@ -1641,7 +1642,8 @@ GENERIC_GRAPH_CALL_ERROR = ("Your graph did not answer as expected. Check that i
 GENERIC_LLM_CALL_ERROR = "Re-ranking with your LLM failed. Check its address, model and API key."
 
 # KB client messages the code builds itself (no library or remote-server text in them).
-_DESIGNED_KB_PREFIXES = (limits.TOO_LARGE, limits.TOO_SLOW, "KB redirected to",
+_DESIGNED_KB_PREFIXES = (limits.TOO_LARGE, limits.TOO_SLOW, kb_client.CANNOT_READ,
+                         "KB redirected to",
                          "Expected a list at response_path", "request_template did not render")
 
 
