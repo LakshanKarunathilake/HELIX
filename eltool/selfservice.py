@@ -170,8 +170,8 @@ def check_self_service_config(cfg: "SessionConfig") -> None:
     owner sees why at save time instead of an empty candidate list later: every
     KB and LLM address must be public https and the graph an encrypted scheme to a
     public address (``HELIX_URL_ALLOWLIST`` and hosted mode do not matter), LLM
-    re-ranking needs the session's own key, and the OpenAI-compatible provider
-    needs a Base URL. Raises ``ValueError`` with a message for the owner.
+    re-ranking needs the session's own key, and with re-ranking on the
+    OpenAI-compatible provider needs a Base URL. Raises ``ValueError`` with a message for the owner.
     """
     checks = [(f"kbs[{i}].endpoint_url", check_outbound_url, kb.endpoint_url)
               for i, kb in enumerate(cfg.kbs)]
@@ -186,5 +186,5 @@ def check_self_service_config(cfg: "SessionConfig") -> None:
             raise ValueError(f"{field}: {e}") from None
     if cfg.enable_llm_rerank and not cfg.llm_api_key:
         raise ValueError(ADD_KEY)
-    if cfg.llm_provider == "openai" and not cfg.llm_base_url:
+    if cfg.enable_llm_rerank and cfg.llm_provider == "openai" and not cfg.llm_base_url:
         raise ValueError(ADD_BASE_URL)

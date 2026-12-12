@@ -1,7 +1,9 @@
 """The decision log: one append-only row per server-side write to a user's layer.
 
-Rows (and reviewers' adjudications) are only ever inserted. There is deliberately no update or delete here,
-so the log cannot be rewritten through this module or the API.
+Rows (and reviewers' adjudications) are only ever inserted. There is deliberately
+no update here, so the log cannot be rewritten through this module or the API.
+The one delete, ``delete_history``, removes a whole self-service session's rows
+when its owner deletes it, and only after ``only_user_logged`` (see there).
 """
 from __future__ import annotations
 
@@ -94,6 +96,50 @@ def has_adjudications(session_name: str) -> bool:
     try:
         return conn.execute("SELECT 1 FROM adjudications WHERE session_name = ? LIMIT 1",
                             (session_name,)).fetchone() is not None
+    finally:
+        conn.close()
+
+
+def _others_logged(conn: sqlite3.Connection, session_name: str, user_id: int) -> bool:
+    return (conn.execute(
+                "SELECT 1 FROM decisions WHERE session_name = ? AND user_id != ? LIMIT 1",
+                (session_name, user_id)).fetchone() is not None
+            or conn.execute(
+                "SELECT 1 FROM adjudications WHERE session_name = ? AND reviewer_id != ? "
+                "LIMIT 1", (session_name, user_id)).fetchone() is not None)
+
+
+def only_user_logged(session_name: str, user_id: int) -> bool:
+    """True when every decision and adjudication of the session was made by
+    ``user_id`` (also when there are none)."""
+    conn = userdb.connect()
+    try:
+        return not _others_logged(conn, session_name, user_id)
+    finally:
+        conn.close()
+
+
+def delete_history(session_name: str, *, only_user: int | None = None) -> None:
+    """Delete every decision and adjudication of one session, in one transaction.
+
+    The log is otherwise append-only: it is the record of other people's work,
+    which an admin keeps even when a session goes. This exists only for an owner
+    deleting their own self-service session in which nobody else logged anything
+    (the caller checks ``only_user_logged`` first): the rows are then the owner's
+    own and go with the session (spec §5.8). It touches no other session's rows.
+
+    With ``only_user`` the check is made again inside the transaction (an
+    adjudication is not written under the API's write lock), and ``ValueError``
+    is raised, with nothing deleted, if someone else's row has appeared.
+    """
+    conn = userdb.connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            if only_user is not None and _others_logged(conn, session_name, only_user):
+                raise ValueError("Someone else has logged work in this session")
+            conn.execute("DELETE FROM decisions WHERE session_name = ?", (session_name,))
+            conn.execute("DELETE FROM adjudications WHERE session_name = ?", (session_name,))
     finally:
         conn.close()
 

@@ -156,7 +156,9 @@ def creator_access(request: Request) -> userdb.User | None:
 
 
 def session_owner_access(name: str, request: Request) -> userdb.User | None:
-    """Dependency: an admin, or the owner of self-service session ``name``.
+    """Dependency: an admin, or the owner of self-service session ``name`` who
+    may still create sessions (an annotator: an owner demoted to reviewer is
+    refused, since reviewers judge others' work and own none).
 
     Anyone else gets 404 whether or not the session exists, so nothing leaks.
     With auth off it passes (None).
@@ -168,6 +170,8 @@ def session_owner_access(name: str, request: Request) -> userdb.User | None:
     user = current_user(request)
     if user is None:
         raise HTTPException(404, "Session not found")
-    if user.role == "admin" or userdb.owner_of(name) == user.id:
+    if user.role == "admin":
+        return user
+    if user.role == "annotator" and userdb.owner_of(name) == user.id:
         return user
     raise HTTPException(404, "Session not found")

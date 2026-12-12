@@ -41,7 +41,7 @@ from eltool import feedback as fb
 from eltool.provenance import classify_method
 from eltool.review import review_payload
 from eltool.hosting import auth_enabled, check_neo4j_uri, check_outbound_url, cors_origins, hosted_mode
-from eltool import decisions, invites, selfservice, userdb
+from eltool import decisions, invites, limits, selfservice, userdb
 from eltool.auth import (annotator_access, auth_gate, creator_access, csrf_gate, current_user,
                          require_admin, session_access, session_owner_access)
 from api import auth_routes, review_routes
@@ -295,6 +295,35 @@ def _may_create(request: Request) -> userdb.User | None:
     if selfservice.settings().open_signup:
         return creator_access(request)
     return require_admin(request)
+
+
+def _may_test(request: Request) -> userdb.User | None:
+    """Dependency for the connection tests: as ``_may_create``, except that an
+    annotator who already owns a self-service session may test with
+    HELIX_OPEN_SIGNUP off (the owner routes key on the owner row, not the flag)."""
+    if selfservice.settings().open_signup:
+        return creator_access(request)
+    user = current_user(request)
+    if (user is not None and user.role == "annotator"
+            and userdb.count_owned(user.id) > 0):
+        return user
+    return require_admin(request)
+
+
+def _test_policy(user: userdb.User | None, session_name: str | None) -> OutboundPolicy:
+    """The outbound policy of a connection test. An admin (or auth off): ADMIN,
+    as before. Anyone else: strict, a named session must be their own (404
+    otherwise, whether or not it exists), and the test counts against their
+    hourly limit (429)."""
+    if user is None or user.role == "admin":
+        return ADMIN
+    if session_name and userdb.owner_of(session_name) != user.id:
+        raise HTTPException(404, "Session not found")
+    try:
+        limits.check_test_rate(user.id)
+    except limits.LimitExceeded as e:
+        raise HTTPException(429, str(e))
+    return OutboundPolicy(strict=True, owner_id=user.id)
 
 
 # A pending upload (written by parse-file, used by create) is named
@@ -650,23 +679,59 @@ def get_session(name: str, user=Depends(session_access)):
     return mask_session(cfg)
 
 
-@app.put("/api/sessions/{name}")
-def update_session(name: str, body: dict = Body(...), admin=Depends(require_admin)):
-    existing = _load_cfg(name)
-    # Blank secrets keep the stored value while the address is unchanged.
-    body = merge_secrets(body, existing)
-    # The input file and the name are fixed at creation; a PUT cannot repoint
-    # the session at another file (or another session's folder).
-    body["session_name"] = name
-    body["input_path"] = existing.input_path
-    _check_context_folder(body.get("context_folder"), name)
+def _self_service_update(name: str, body: dict, existing: SessionConfig,
+                         user: userdb.User) -> SessionConfig:
+    """The owner's edit of their self-service session: the body is clamped to the
+    field allow-list and laid over the stored config (which keeps everything the
+    owner may not set), secrets are merged, then the strict checks run."""
     try:
-        cfg = SessionConfig(**body)
+        clamped = selfservice.clamp_for_self_service(body, owner_name=user.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    merged = existing.model_dump()
+    # A key left out of the body counts as blank, so merge_secrets reuses the
+    # stored one only while it still goes to the same LLM.
+    merged["llm_api_key"] = None
+    merged.update(clamped)
+    merged["context_folder"] = str(session_dir(name) / "context")
+    merged = merge_secrets(merged, existing)
+    merged["session_name"] = name
+    merged["input_path"] = existing.input_path
+    try:
+        cfg = SessionConfig(**merged)
     except ValidationError as e:
         raise HTTPException(400, _safe_validation_error(e))
     except Exception as e:
         raise HTTPException(400, f"Could not save session ({type(e).__name__})")
-    _check_hosted_urls(cfg)
+    try:
+        selfservice.check_self_service_config(cfg)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    _check_hosted_urls(cfg, OutboundPolicy(strict=True, owner_id=user.id))
+    return cfg
+
+
+@app.put("/api/sessions/{name}")
+def update_session(name: str, body: dict = Body(...), admin=Depends(session_owner_access)):
+    existing = _load_cfg(name)
+    if admin is not None and admin.role != "admin":
+        # session_owner_access: an annotator who owns this self-service session
+        cfg = _self_service_update(name, body, existing, admin)
+    else:
+        # Blank secrets keep the stored value while the address is unchanged.
+        body = merge_secrets(body, existing)
+        # The input file and the name are fixed at creation; a PUT cannot repoint
+        # the session at another file (or another session's folder).
+        body["session_name"] = name
+        body["input_path"] = existing.input_path
+        _check_context_folder(body.get("context_folder"), name)
+        try:
+            cfg = SessionConfig(**body)
+        except ValidationError as e:
+            raise HTTPException(400, _safe_validation_error(e))
+        except Exception as e:
+            raise HTTPException(400, f"Could not save session ({type(e).__name__})")
+        _check_hosted_urls(cfg)
     try:
         cfg.save(session_config_path(name))
         df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
@@ -730,19 +795,35 @@ def llm_default_prompt():
     return {"prompt": DEFAULT_SYSTEM_PROMPT}
 
 
-@app.delete("/api/sessions/{name}", dependencies=[Depends(require_admin)])
-def delete_session(name: str):
+@app.delete("/api/sessions/{name}")
+def delete_session(name: str, user=Depends(session_owner_access)):
     path = session_dir(_require_session_name(name))
     with _WRITE_LOCK:   # no save can log a decision between the check and the delete
         if not path.exists():
             raise HTTPException(404, "Session not found")
-        if auth_enabled() and decisions.has_decisions(name):
-            raise HTTPException(409, "This session has logged decisions and cannot be deleted")
-        if auth_enabled() and decisions.has_adjudications(name):
-            raise HTTPException(409, "This session has adjudications and cannot be deleted")
-        shutil.rmtree(path)
+        if user is not None and user.role != "admin":
+            # session_owner_access: the owner of this self-service session. Their
+            # own logged work goes with it; anyone else's needs an admin.
+            ask_admin = HTTPException(409, "Ask an admin to delete this session")
+            if not decisions.only_user_logged(name, user.id):
+                raise ask_admin
+            # The history first, re-checked in its own transaction: if the folder
+            # then fails to go, the owner can simply delete again.
+            try:
+                decisions.delete_history(name, only_user=user.id)
+            except ValueError:
+                raise ask_admin from None
+            shutil.rmtree(path)
+        else:
+            if auth_enabled() and decisions.has_decisions(name):
+                raise HTTPException(409,
+                                    "This session has logged decisions and cannot be deleted")
+            if auth_enabled() and decisions.has_adjudications(name):
+                raise HTTPException(409, "This session has adjudications and cannot be deleted")
+            shutil.rmtree(path)
         if auth_enabled():
             userdb.delete_memberships_for_session(name)
+            userdb.delete_owner(name)   # no-op for an admin-made session
             invites.forget_session(name)
     return {"ok": True}
 
@@ -1495,9 +1576,11 @@ class GraphTestRequest(BaseModel):
     session_name: str | None = None   # reuse that session's stored password if unchanged
 
 
-@app.post("/api/graph/test", dependencies=[Depends(require_admin)])
-def graph_test(req: GraphTestRequest):
-    """Check a Neo4j connection before saving it. Never raises; returns ok/error."""
+@app.post("/api/graph/test")
+def graph_test(req: GraphTestRequest, user=Depends(_may_test)):
+    """Check a Neo4j connection before saving it. Never raises; returns ok/error
+    (a 404, 403 or 429 only from ``_test_policy``, before anything is tried)."""
+    policy = _test_policy(user, req.session_name)
     try:
         graph = fill_graph_secret(req.graph, _existing_or_none(req.session_name))
         conn = GraphConnection(**graph)
@@ -1505,7 +1588,7 @@ def graph_test(req: GraphTestRequest):
         return {"ok": False, "error": _safe_validation_error(e)}
     client = None
     try:
-        client = Neo4jGraphClient.from_connection(conn)
+        client = Neo4jGraphClient.from_connection(conn, **_strict_kw(policy))
         return {"ok": True, "nodes": client.ping()}
     except GraphError as e:
         return {"ok": False, "error": str(e)}
@@ -1834,15 +1917,16 @@ def _safe_validation_error(e: ValidationError) -> str:
     )
 
 
-@app.post("/api/kb/test", dependencies=[Depends(require_admin)])
-def test_kb(req: TestKBRequest):
+@app.post("/api/kb/test")
+def test_kb(req: TestKBRequest, user=Depends(_may_test)):
+    policy = _test_policy(user, req.session_name)
     try:
         try:
             kb_dict = fill_kb_secret(req.kb_config, _existing_or_none(req.session_name))
             kb_cfg = KBConfig(**kb_dict)
         except ValidationError as e:
             return {"ok": False, "error": _safe_validation_error(e)}
-        cands = KBClient(kb_cfg).query(req.label)
+        cands = KBClient(kb_cfg, policy=policy).query(req.label)
         return {"ok": True, "candidates": _serialize_candidates(cands)}
     except Exception as e:
         return {"ok": False, "error": str(e)}
