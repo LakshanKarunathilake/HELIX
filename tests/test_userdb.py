@@ -64,8 +64,8 @@ def test_schema_is_idempotent(auth_env):
     c2 = userdb.connect()
     tables = {r["name"] for r in c2.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"users", "invites", "auth_sessions", "memberships",
-            "decisions", "adjudications"} <= tables
-    assert c2.execute("PRAGMA user_version").fetchone()[0] == 3
+            "decisions", "adjudications", "session_owners"} <= tables
+    assert c2.execute("PRAGMA user_version").fetchone()[0] == 4
     assert c2.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     assert c2.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
     c2.close()
