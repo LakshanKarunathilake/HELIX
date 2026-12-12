@@ -111,6 +111,18 @@ export function Configure() {
     enabled: isEdit,
   })
 
+  // A non-admin may configure only the sessions they own: a shared or admin-made
+  // session (which they can open, but not edit or delete) sends them home.
+  const { data: sessionsList } = useQuery({
+    queryKey: ['sessions'],
+    queryFn: api.getSessions,
+    enabled: isEdit && auth && !isAdmin,
+  })
+  useEffect(() => {
+    if (!isEdit || !auth || isAdmin || !sessionsList) return
+    if (!(sessionsList.owned ?? []).includes(sessionName!)) navigate('/', { replace: true })
+  }, [isEdit, auth, isAdmin, sessionsList, sessionName, navigate])
+
   useEffect(() => {
     if (!existingCfg) return
     setName(existingCfg.session_name)
