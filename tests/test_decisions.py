@@ -301,7 +301,9 @@ def test_no_route_modifies_decisions():
                if "decisions" in getattr(r, "path", "")
                and set(getattr(r, "methods", None) or ()) - {"GET", "HEAD"}]
     assert writers == []
-    assert not [n for n in dir(decisions) if n.startswith(("update", "delete", "remove"))]
+    # The one delete: an owner's own self-service session history (spec §5.8).
+    assert [n for n in dir(decisions)
+            if n.startswith(("update", "delete", "remove"))] == ["delete_history"]
 
 
 def test_latest_human_or_script_ignores_feedback(world, as_user):

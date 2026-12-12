@@ -81,31 +81,73 @@ def _parse(url: str, allowed_schemes: set[str]):
     return scheme, host, port or _DEFAULT_PORTS[scheme], rebuilt
 
 
-def _require_public(host: str) -> None:
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _is_public(a: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if a.version == 6 and a.is_site_local:
+        return False        # fec0::/10: deprecated, but routed inside some sites
+    if a.version == 6 and a.ipv4_mapped is not None:
+        a = a.ipv4_mapped
+    elif a.version == 6 and a in _NAT64:
+        # the well-known NAT64 prefix reaches the IPv4 address it embeds
+        a = ipaddress.IPv4Address(int(a) & 0xFFFFFFFF)
+    elif a.version == 6 and a.sixtofour is not None:
+        # 6to4 (2002::/16) reaches the IPv4 address it embeds, whatever this
+        # Python's patch level says about the prefix itself
+        a = a.sixtofour
+    # is_global excludes private, loopback, link-local, reserved, CGNAT
+    # (100.64.0.0/10) and the other IANA special-purpose ranges.
+    return a.is_global and not a.is_multicast
+
+
+def resolve(host: str, port: int | None = None) -> list[str]:
+    """Every address ``host`` resolves to, in order, without duplicates (one
+    lookup; a literal address is returned as is)."""
     try:
-        addrs = [ipaddress.ip_address(host)]
+        return [str(ipaddress.ip_address(host))]
     except ValueError:
-        try:
-            infos = socket.getaddrinfo(host, None)
-        except (OSError, UnicodeError) as e:
-            raise UnsafeURLError(f"Cannot resolve host '{host}'") from e
-        try:
-            addrs = [ipaddress.ip_address(i[4][0].split("%")[0]) for i in infos]
-        except ValueError as e:
-            raise UnsafeURLError(f"Host '{host}' resolved to an invalid address") from e
+        pass
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError) as e:
+        raise UnsafeURLError(f"Cannot resolve host '{host}'") from e
+    out: list[str] = []
+    try:
+        for i in infos:
+            ip = str(ipaddress.ip_address(i[4][0].split("%")[0]))
+            if ip not in out:
+                out.append(ip)
+    except ValueError as e:
+        raise UnsafeURLError(f"Host '{host}' resolved to an invalid address") from e
+    return out
+
+
+def public_addresses(host: str, port: int | None = None) -> list[str]:
+    """``resolve(host, port)``, only when every address in it is public."""
+    addrs = resolve(host, port)
     if not addrs:
         raise UnsafeURLError(f"Host '{host}' did not resolve")
     for a in addrs:
-        if a.version == 6 and a.ipv4_mapped is not None:
-            a = a.ipv4_mapped
-        # is_global excludes private, loopback, link-local, reserved, CGNAT
-        # (100.64.0.0/10) and the other IANA special-purpose ranges.
-        if not a.is_global or a.is_multicast:
+        if not _is_public(ipaddress.ip_address(a)):
             raise UnsafeURLError(f"Host '{host}' resolves to a non-public address")
+    return addrs
 
 
-def _check(url: str, schemes: set[str], hosted_schemes: set[str]) -> str:
+def _require_public(host: str) -> None:
+    public_addresses(host)
+
+
+def _check(url: str, schemes: set[str], hosted_schemes: set[str], strict: bool = False) -> str:
     scheme, host, port, rebuilt = _parse(url, schemes)
+    if strict:
+        # A self-service session: the operator's allow-list is for the
+        # operator's own sessions, and the rules apply in local mode too.
+        if scheme not in hosted_schemes:
+            raise UnsafeURLError(f"URL scheme '{scheme}' is not allowed for your session; "
+                                 f"use {' or '.join(sorted(hosted_schemes))}")
+        _require_public(host)
+        return rebuilt
     if not hosted_mode():
         return rebuilt
     if f"{host}:{port}" in url_allowlist():
@@ -116,12 +158,17 @@ def _check(url: str, schemes: set[str], hosted_schemes: set[str]) -> str:
     return rebuilt
 
 
-def check_outbound_url(url: str) -> str:
+def check_outbound_url(url: str, *, strict: bool = False) -> str:
     """Validate a KB or model URL (http/https). Returns the URL to send to,
-    rebuilt from the parsed parts; callers must use it instead of ``url``."""
-    return _check(url, _HTTP_SCHEMES, {"https"})
+    rebuilt from the parsed parts; callers must use it instead of ``url``.
+
+    ``strict`` (self-service sessions): public https only, whether or not
+    hosted mode is on, and ``HELIX_URL_ALLOWLIST`` is not consulted."""
+    return _check(url, _HTTP_SCHEMES, {"https"}, strict)
 
 
-def check_neo4j_uri(uri: str) -> str:
-    """Validate a Neo4j connection URI. Returns the URI to connect to."""
-    return _check(uri, _NEO4J_ALL, _NEO4J_ENCRYPTED)
+def check_neo4j_uri(uri: str, *, strict: bool = False) -> str:
+    """Validate a Neo4j connection URI. Returns the URI to connect to.
+
+    ``strict``: encrypted schemes to a public address only, as above."""
+    return _check(uri, _NEO4J_ALL, _NEO4J_ENCRYPTED, strict)

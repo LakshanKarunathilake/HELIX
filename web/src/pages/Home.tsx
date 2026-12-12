@@ -7,15 +7,55 @@ import { useAuth } from '@/hooks/useAuth'
 
 const reviewPath = (name: string) => `/review/${encodeURIComponent(name)}`
 
+/** A self-service session is stored as `u<owner id>-<slug>`; its owner sees just the slug. */
+const ownName = (name: string) => name.replace(/^u\d+-/, '')
+
+/** What a card shows besides its progress: the tag, the shown name and an admin's owner line. */
+interface CardInfo {
+  label: string
+  tag?: 'Own' | 'Shared'
+  owner?: string
+}
+
 export function Home() {
   const navigate = useNavigate()
   const { isAdmin, auth, user, loading } = useAuth()
   // Reviewing exists only with accounts: never offered when auth is off or still loading.
   const role = !loading && auth ? user?.role : undefined
-  const { data: sessions, isLoading, error } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['sessions'],
     queryFn: api.getSessions,
   })
+  const { data: info } = useQuery({ queryKey: ['info'], queryFn: api.getInfo, staleTime: Infinity })
+  const sessions = data?.sessions
+  const owned = new Set(data?.owned ?? [])   // missing with auth off
+  const quota = data?.quota ?? null          // missing with auth off, null for admins
+  // Admins always create; annotators only while the server lets anyone sign up.
+  const canCreate = isAdmin || (role === 'annotator' && !!info?.open_signup)
+  const showQuota = role === 'annotator' && canCreate && quota !== null
+  const full = quota !== null && quota.used >= quota.max
+  const tagged = role === 'admin' || role === 'annotator'   // tags need accounts: never auth off
+  const cardInfo = (name: string): CardInfo => {
+    const own = owned.has(name)
+    const tag = tagged ? (own ? 'Own' : 'Shared') : undefined
+    if (role === 'annotator' && own) return { label: ownName(name), tag }
+    return { label: name, tag, owner: role === 'admin' ? data?.owners?.[name] : undefined }
+  }
+  const card = (name: string) => role === 'reviewer' ? (
+    <ReviewerCard key={name} name={name} />
+  ) : (
+    <SessionCard
+      key={name}
+      name={name}
+      info={cardInfo(name)}
+      canConfigure={isAdmin || (role === 'annotator' && owned.has(name))}
+      canReview={role === 'admin'}
+    />
+  )
+  // An annotator with sessions of their own sees the ones shared with them apart.
+  const mine = (sessions ?? []).filter(n => owned.has(n))
+  const sharedWithMe = (sessions ?? []).filter(n => !owned.has(n))
+  const split = role === 'annotator' && mine.length > 0 && sharedWithMe.length > 0
 
   return (
     <div className="max-w-4xl mx-auto px-6 py-10">
@@ -36,13 +76,23 @@ export function Home() {
       {/* actions */}
       <div className="flex items-center justify-between mb-6">
         <h2 className="text-lg font-semibold text-gray-800">Sessions</h2>
-        {isAdmin && (
-          <button className="btn-primary" onClick={() => navigate('/configure')}>
-            <PlusCircle className="w-4 h-4" />
-            New session
-          </button>
+        {canCreate && (
+          <div className="flex items-center gap-3">
+            {showQuota && quota && (
+              <span className="text-sm text-gray-500">{quota.used} of {quota.max} sessions used</span>
+            )}
+            <button className="btn-primary" onClick={() => navigate('/configure')}>
+              <PlusCircle className="w-4 h-4" />
+              New session
+            </button>
+          </div>
         )}
       </div>
+      {showQuota && full && quota && (
+        <p className="text-sm text-amber-700 mb-4 -mt-3 text-right">
+          You have {quota.used} of {quota.max} sessions. Delete one to create another.
+        </p>
+      )}
 
       {/* list */}
       {isLoading && (
@@ -57,33 +107,51 @@ export function Home() {
         </div>
       )}
       {sessions && sessions.length === 0 && (
-        <div className="card p-12 flex flex-col items-center gap-4 text-center">
-          <PenLine className="w-10 h-10 text-gray-300" />
-          <p className="text-gray-500">
-            {isAdmin ? 'No sessions yet. Create one to get started.' : 'No sessions yet. An admin will add you to one.'}
-          </p>
-          {isAdmin && (
-            <button className="btn-primary" onClick={() => navigate('/configure')}>
-              <PlusCircle className="w-4 h-4" /> New session
-            </button>
-          )}
-        </div>
+        role === 'annotator' && canCreate ? (
+          <div className="card p-12 flex flex-col items-center gap-4 text-center">
+            <PenLine className="w-10 h-10 text-gray-300" />
+            <h3 className="text-lg font-semibold text-gray-800">Start your first session</h3>
+            <p className="text-gray-500">
+              Upload a CSV of mentions, then point it at your own search server, graph and LLM.
+            </p>
+            <div className="flex items-center gap-4">
+              <button className="btn-primary" onClick={() => navigate('/configure')}>
+                <PlusCircle className="w-4 h-4" /> New session
+              </button>
+              <Link className="text-sm font-medium text-brand-700 hover:underline" to="/help/search-server">
+                Setup guides
+              </Link>
+            </div>
+          </div>
+        ) : (
+          <div className="card p-12 flex flex-col items-center gap-4 text-center">
+            <PenLine className="w-10 h-10 text-gray-300" />
+            <p className="text-gray-500">
+              {isAdmin ? 'No sessions yet. Create one to get started.' : 'No sessions yet. An admin will add you to one.'}
+            </p>
+            {isAdmin && (
+              <button className="btn-primary" onClick={() => navigate('/configure')}>
+                <PlusCircle className="w-4 h-4" /> New session
+              </button>
+            )}
+          </div>
+        )
       )}
-      {sessions && sessions.length > 0 && (
+      {sessions && sessions.length > 0 && !split && <div className="grid gap-3">{sessions.map(card)}</div>}
+      {sessions && split && (
         <div className="grid gap-3">
-          {sessions.map(name => role === 'reviewer' ? (
-            <ReviewerCard key={name} name={name} />
-          ) : (
-            <SessionCard key={name} name={name} canConfigure={isAdmin} canReview={role === 'admin'} />
-          ))}
+          {mine.map(card)}
+          <h3 className="text-sm font-semibold text-gray-500 mt-4">Shared with you</h3>
+          {sharedWithMe.map(card)}
         </div>
       )}
     </div>
   )
 }
 
-function SessionCard({ name, canConfigure, canReview }: {
+function SessionCard({ name, info, canConfigure, canReview }: {
   name: string
+  info: CardInfo
   canConfigure: boolean
   canReview: boolean
 }) {
@@ -100,7 +168,7 @@ function SessionCard({ name, canConfigure, canReview }: {
   return (
     <div className="card p-5 flex items-center gap-4 hover:shadow-md transition-shadow">
       <div className="flex-1 min-w-0">
-        <CardTitle name={name} complete={complete} />
+        <CardTitle name={info.label} complete={complete} tag={info.tag} owner={info.owner} />
         {progress ? (
           <ProgressBar done={progress.done} total={progress.total} unit="annotated" />
         ) : (
@@ -163,10 +231,21 @@ function ReviewerCard({ name }: { name: string }) {
   )
 }
 
-function CardTitle({ name, complete }: { name: string; complete: boolean }) {
+function CardTitle({ name, complete, tag, owner }: {
+  name: string
+  complete: boolean
+  tag?: 'Own' | 'Shared'
+  owner?: string
+}) {
   return (
     <div className="flex items-center gap-2">
       <p className="font-semibold text-gray-900 truncate">{name}</p>
+      {tag && (
+        <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-600 bg-gray-50 border border-gray-200 rounded-full px-2 py-0.5">
+          {tag}
+        </span>
+      )}
+      {owner && <span className="text-xs text-gray-400 truncate">{owner}</span>}
       {complete && (
         <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-full px-2 py-0.5">
           <CheckCircle2 className="w-3 h-3" /> Complete

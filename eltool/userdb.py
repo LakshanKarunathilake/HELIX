@@ -21,7 +21,7 @@ AUTH_SESSION_DAYS = 14
 AUTH_IDLE_HOURS = 24
 # "last seen" is written at most this often, so reading does not mean writing
 _TOUCH_EVERY = timedelta(minutes=5)
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # added to ``adjudications`` in version 2; NULL on decisions saved before it
 _V2_COLUMNS = ("basis", "source_users", "based_on")
 # SQLite fails the switch to WAL with "database is locked", without waiting, when
@@ -91,6 +91,11 @@ CREATE TABLE IF NOT EXISTS adjudications (
     based_on     TEXT
 );
 CREATE INDEX IF NOT EXISTS adjudications_by_row ON adjudications (session_name, row_idx);
+CREATE TABLE IF NOT EXISTS session_owners (
+    session_name TEXT PRIMARY KEY,
+    owner_id     INTEGER NOT NULL REFERENCES users(id),
+    created_at   TEXT NOT NULL
+);
 """
 
 
@@ -140,6 +145,7 @@ def _upgrade(conn: sqlite3.Connection) -> None:
         present = {r["name"] for r in conn.execute("PRAGMA table_info(auth_sessions)")}
         if "last_seen_at" not in present:
             conn.execute("ALTER TABLE auth_sessions ADD COLUMN last_seen_at TEXT")
+        # version 4 adds session_owners (created by the loop above)
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -288,6 +294,114 @@ def is_member(session_name: str, user_id: int) -> bool:
         conn.close()
 
 
+def set_owner(session_name: str, owner_id: int) -> None:
+    """Mark ``session_name`` as a self-service session of ``owner_id``."""
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO session_owners (session_name, owner_id, created_at) "
+                "VALUES (?, ?, ?)", (session_name, owner_id, _now()))
+    finally:
+        conn.close()
+
+
+def owner_of(session_name: str) -> int | None:
+    conn = connect()
+    try:
+        row = conn.execute("SELECT owner_id FROM session_owners WHERE session_name = ?",
+                           (session_name,)).fetchone()
+        return None if row is None else row["owner_id"]
+    finally:
+        conn.close()
+
+
+def owned_sessions(user_id: int) -> list[str]:
+    conn = connect()
+    try:
+        return [r["session_name"] for r in conn.execute(
+            "SELECT session_name FROM session_owners WHERE owner_id = ? "
+            "ORDER BY session_name", (user_id,))]
+    finally:
+        conn.close()
+
+
+def count_owned(user_id: int) -> int:
+    conn = connect()
+    try:
+        return conn.execute("SELECT COUNT(*) FROM session_owners WHERE owner_id = ?",
+                            (user_id,)).fetchone()[0]
+    finally:
+        conn.close()
+
+
+def count_users() -> int:
+    """Every account, active or not."""
+    conn = connect()
+    try:
+        return conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def delete_owner(session_name: str) -> None:
+    conn = connect()
+    try:
+        with conn:
+            conn.execute("DELETE FROM session_owners WHERE session_name = ?", (session_name,))
+    finally:
+        conn.close()
+
+
+def claim_session_slot(session_name: str, owner_id: int, max_sessions: int | None) -> bool:
+    """Take one of the owner's session slots, atomically.
+
+    In one ``BEGIN IMMEDIATE`` transaction: count the owner's sessions, refuse
+    (False) when ``max_sessions`` is not None and already reached, otherwise
+    insert the owner row and the owner's membership. Two simultaneous requests
+    therefore cannot both take the last slot. Also False, with nothing written,
+    when ``session_name`` already has an owner.
+    """
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            with conn:
+                if max_sessions is not None and conn.execute(
+                        "SELECT COUNT(*) FROM session_owners WHERE owner_id = ?",
+                        (owner_id,)).fetchone()[0] >= max_sessions:
+                    return False
+                conn.execute(
+                    "INSERT INTO session_owners (session_name, owner_id, created_at) "
+                    "VALUES (?, ?, ?)", (session_name, owner_id, _now()))
+                conn.execute(
+                    "INSERT OR IGNORE INTO memberships (session_name, user_id) VALUES (?, ?)",
+                    (session_name, owner_id))
+            return True
+        except sqlite3.IntegrityError:
+            return False
+    finally:
+        conn.close()
+
+
+def release_session_slot(session_name: str, owner_id: int, keep_membership: bool) -> None:
+    """Undo ``claim_session_slot`` in one transaction: delete the owner row (only
+    if ``owner_id`` holds it) and, unless ``keep_membership``, the owner's
+    membership. Either both go or neither does, so a slot is never left taken
+    by a session that was not created."""
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            conn.execute("DELETE FROM session_owners WHERE session_name = ? AND owner_id = ?",
+                         (session_name, owner_id))
+            if not keep_membership:
+                conn.execute("DELETE FROM memberships WHERE session_name = ? AND user_id = ?",
+                             (session_name, owner_id))
+    finally:
+        conn.close()
+
+
 def count_active_admins() -> int:
     conn = connect()
     try:
@@ -334,15 +448,19 @@ def update_user(user_id: int, role: str | None = None, active: bool | None = Non
 
 
 def replace_memberships(user_id: int, session_names: list[str]) -> list[str]:
-    """Make ``session_names`` exactly the user's memberships, atomically.
+    """Make ``session_names`` exactly the user's memberships, atomically, except
+    that the user stays a member of every session they own (an owner is never
+    locked out of their own self-service session by an admin's edit).
     Raises LookupError if the user does not exist. Returns the new sorted list."""
-    wanted = sorted(set(session_names))
     conn = connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
         with conn:
             if conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone() is None:
                 raise LookupError(f"No user with id {user_id}")
+            owned = {r["session_name"] for r in conn.execute(
+                "SELECT session_name FROM session_owners WHERE owner_id = ?", (user_id,))}
+            wanted = sorted(set(session_names) | owned)
             conn.execute("DELETE FROM memberships WHERE user_id = ?", (user_id,))
             conn.executemany(
                 "INSERT INTO memberships (session_name, user_id) VALUES (?, ?)",

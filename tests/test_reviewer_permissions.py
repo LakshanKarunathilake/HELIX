@@ -143,7 +143,7 @@ def test_every_session_write_route_is_guarded():
     from api.main import app
 
     prefix = "/api/sessions/{name}"
-    guards = {"annotator_access", "require_admin", "reviewer_access"}
+    guards = {"annotator_access", "require_admin", "reviewer_access", "session_owner_access"}
     read_only = {f"{prefix}/{p}" for p in ("candidates", "graph/candidates", "graph/document")}
     checked, unguarded = 0, []
     for route in app.routes:

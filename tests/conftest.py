@@ -49,3 +49,35 @@ def login_as():
         client.cookies.set(COOKIE_NAME, userdb.create_auth_session(user.id))
         return client
     return _login
+
+
+class _PinnedSessionDouble:
+    """Stands in for ``pinning.pinned_requests_session`` (the one seam a
+    self-service KB call goes through): sends each request to whatever the
+    test put in place of ``requests.get`` / ``requests.post``. Test only: the
+    KB client never uses those for a self-service call, only this seam."""
+
+    def __init__(self, url):
+        self.url = url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def request(self, verb, url, **kw):
+        import requests
+        return (requests.post if verb == "POST" else requests.get)(url, **kw)
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def pinned_seam(monkeypatch):
+    """Self-service KB calls reach the test's stand-in for requests.get/post
+    through the pinned-session seam (the replies must stream: iter_content)."""
+    from eltool import pinning
+    monkeypatch.setattr(pinning, "pinned_requests_session", _PinnedSessionDouble)
+    return _PinnedSessionDouble

@@ -7,6 +7,7 @@ Run from the ELTool root:
 from __future__ import annotations
 
 import csv
+import functools
 import glob
 import io
 import json
@@ -41,17 +42,19 @@ from eltool import feedback as fb
 from eltool.provenance import classify_method
 from eltool.review import review_payload
 from eltool.hosting import auth_enabled, check_neo4j_uri, check_outbound_url, cors_origins, hosted_mode
-from eltool import decisions, invites, userdb
-from eltool.auth import (annotator_access, auth_gate, csrf_gate, current_user, require_admin,
-                         session_access)
+from eltool import decisions, invites, limits, selfservice, userdb
+from eltool.auth import (annotator_access, auth_gate, creator_access, csrf_gate, current_user,
+                         require_admin, session_access, session_owner_access)
 from api import auth_routes, review_routes
 from eltool.context_upload import ContextUploadError, extract_context_zip
-from eltool.graph_client import GraphError, Neo4jGraphClient, load_neo4j_settings
+from eltool.graph_client import GraphDriverError, GraphError, Neo4jGraphClient, load_neo4j_settings
 from eltool.graph_pool import GraphClientPool, resolve_graph_client
 from eltool.hosting import UnsafeURLError
 from eltool.secrets import fill_graph_secret, fill_kb_secret, mask_session, merge_secrets
+from eltool import kb_client
 from eltool.kb_client import KBClient, entity_url, fetch_entity
 from eltool.llm_reranker import LLMRerankError, LLMReranker
+from eltool.outbound import ADMIN, OutboundPolicy, policy_for
 from eltool.metrics import metrics
 from eltool.session import (
     input_copy_path, list_sessions, output_csv_path, output_snapshot_path,
@@ -96,6 +99,10 @@ _TMP = Path("/tmp/eltool_uploads")
 _TMP.mkdir(exist_ok=True)
 
 MAX_CONTEXT_UPLOAD = 50 * 1024 * 1024
+# A non-admin's context zip may unpack to this many times its upload cap, and
+# hold this many files (admins: extract_context_zip's defaults).
+CONTEXT_UNPACK_FACTOR = 10
+SELF_CONTEXT_MAX_MEMBERS = 5000
 
 
 app.include_router(auth_routes.router)
@@ -125,8 +132,12 @@ def _firebase_web_config() -> dict | None:
 
 @app.get("/api/info")
 def get_info():
+    cfg = selfservice.settings()
     return {"hosted": hosted_mode(), "auth": auth_enabled(), "firebase": _firebase_web_config(),
-            "notice": os.environ.get("HELIX_NOTICE", "").strip() or None}
+            "notice": os.environ.get("HELIX_NOTICE", "").strip() or None,
+            "open_signup": cfg.open_signup,
+            "limits": {"max_sessions": cfg.max_sessions, "max_upload_mb": cfg.max_upload_mb,
+                       "max_rows": cfg.max_rows, "max_context_mb": cfg.max_context_mb}}
 
 
 def _require_session_name(name: str) -> str:
@@ -220,10 +231,32 @@ def _check_confined(cfg: SessionConfig, name: str) -> None:
     _check_context_folder(cfg.context_folder, name)
 
 
-def _check_hosted_urls(cfg: SessionConfig) -> None:
-    """Hosted mode: refuse KB, Neo4j and LLM addresses the outbound guard blocks,
-    at save time, so the creator sees why instead of an empty candidate list."""
-    if not hosted_mode():
+def _caller_limited(route):
+    """Route decorator: while the route runs, a non-admin caller's outbound
+    calls on an admin-made session count against their own hourly and
+    parallel limits (keyed on their user id). Admins and auth off stay
+    unlimited; a self-service session's calls count against its owner, as
+    before, whoever calls."""
+    @functools.wraps(route)
+    def wrapper(*args, **kwargs):
+        user = kwargs.get("user")
+        uid = user.id if user is not None and user.role != "admin" else None
+        with limits.limit_caller(uid):
+            return route(*args, **kwargs)
+    return wrapper
+
+
+def _strict_kw(policy: OutboundPolicy) -> dict:
+    """``{"policy": policy}`` for a self-service session, else nothing: admin
+    sessions call the KB, graph and LLM helpers exactly as before."""
+    return {"policy": policy} if policy.strict else {}
+
+
+def _check_hosted_urls(cfg: SessionConfig, policy: OutboundPolicy = ADMIN) -> None:
+    """Hosted mode, or a self-service session: refuse KB, Neo4j and LLM addresses
+    the outbound guard blocks, at save time, so the creator sees why instead of
+    an empty candidate list."""
+    if not hosted_mode() and not policy.strict:
         return
     checks = [(f"kbs[{i}].endpoint_url", check_outbound_url, kb.endpoint_url)
               for i, kb in enumerate(cfg.kbs)]
@@ -233,7 +266,7 @@ def _check_hosted_urls(cfg: SessionConfig) -> None:
         checks.append(("llm_base_url", check_outbound_url, cfg.llm_base_url))
     for field, check, url in checks:
         try:
-            check(url)
+            check(url, strict=policy.strict)
         except UnsafeURLError as e:
             raise HTTPException(400, f"{field}: {e}")
 
@@ -249,18 +282,185 @@ def get_sessions(request: Request):
     if user is not None and user.role != "admin":
         mine = set(userdb.sessions_for(user.id))
         names = [n for n in names if n in mine]
-    return {"sessions": names}
+    body: dict[str, Any] = {"sessions": names}
+    if user is not None:  # auth off has no accounts: the reply stays as it was
+        body["owned"] = [n for n in userdb.owned_sessions(user.id) if n in names]
+        if user.role == "admin":
+            emails: dict[int, str] = {}
+            owners: dict[str, str] = {}
+            for n in names:
+                oid = userdb.owner_of(n)
+                if oid is None:
+                    continue
+                if oid not in emails:
+                    owner = userdb.get_user(oid)
+                    emails[oid] = owner.email if owner else ""
+                if emails[oid]:
+                    owners[n] = emails[oid]
+            body["quota"] = None
+            body["owners"] = owners
+        else:
+            body["quota"] = {"used": userdb.count_owned(user.id),
+                             "max": selfservice.settings().max_sessions}
+    return body
 
 
-@app.post("/api/sessions/parse-file", dependencies=[Depends(require_admin)])
-async def parse_file(file: UploadFile = File(...)):
-    """Upload a CSV/TSV, return columns + preview. File stored in /tmp."""
-    content = await file.read()
+def _may_create(request: Request) -> userdb.User | None:
+    """Dependency for creating a session: ``creator_access`` (admins and
+    annotators) when HELIX_OPEN_SIGNUP is on; otherwise admins only, with the
+    same 403 as before the setting existed."""
+    if selfservice.settings().open_signup:
+        return creator_access(request)
+    return require_admin(request)
+
+
+def _may_test(request: Request) -> userdb.User | None:
+    """Dependency for the connection tests: as ``_may_create``, except that an
+    annotator who already owns a self-service session may test with
+    HELIX_OPEN_SIGNUP off (the owner routes key on the owner row, not the flag)."""
+    if selfservice.settings().open_signup:
+        return creator_access(request)
+    user = current_user(request)
+    if (user is not None and user.role == "annotator"
+            and userdb.count_owned(user.id) > 0):
+        return user
+    return require_admin(request)
+
+
+def _test_policy(user: userdb.User | None, session_name: str | None) -> OutboundPolicy:
+    """The outbound policy of a connection test. An admin (or auth off): ADMIN,
+    as before. Anyone else: strict, a named session must be their own (404
+    otherwise, whether or not it exists), and the test counts against their
+    hourly limit (429). An admin testing for a named self-service session
+    (one with an owner row) gets that session's strict policy, as its calls do."""
+    if user is None or user.role == "admin":
+        if session_name and SLUG_RE.fullmatch(session_name):
+            return policy_for(session_name)
+        return ADMIN
+    if session_name and userdb.owner_of(session_name) != user.id:
+        raise HTTPException(404, "Session not found")
+    try:
+        limits.check_test_rate(user.id)
+    except limits.LimitExceeded as e:
+        raise HTTPException(429, str(e))
+    return OutboundPolicy(strict=True, owner_id=user.id)
+
+
+# A pending upload (written by parse-file, used by create) is named
+# ``u<uploader id>-<32 hex>_<file name>``. The server writes the prefix and the
+# random part; the client's file name (cut to a bare name by _safe_filename)
+# only ever follows them, so it cannot make a file look like someone else's.
+_PENDING_RE = re.compile(r"u(\d+)-[0-9a-f]{32}_")
+PENDING_MAX_PER_USER = 3
+PENDING_MAX_AGE_SECONDS = 3600
+_UPLOAD_CHUNK = 1024 * 1024
+
+
+def _pending_owner(path: Path) -> int | None:
+    m = _PENDING_RE.match(path.name)
+    return int(m.group(1)) if m else None
+
+
+def _pending_files() -> list[Path]:
+    try:
+        return [p for p in _TMP.iterdir() if _pending_owner(p) is not None and p.is_file()]
+    except OSError:
+        return []
+
+
+def _drop(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Could not remove the pending upload %s", path.name)
+
+
+def _sweep_pending(user: userdb.User, trim: bool = False) -> None:
+    """Remove non-admins' pending uploads older than an hour and, with ``trim``,
+    all but ``user``'s newest PENDING_MAX_PER_USER. Admins' files are left alone,
+    as before."""
+    now = datetime.now(timezone.utc).timestamp()
+    roles: dict[int, str | None] = {}
+    mine: list[tuple[float, Path]] = []
+    for p in _pending_files():
+        owner = _pending_owner(p)
+        if owner not in roles:
+            u = userdb.get_user(owner)
+            roles[owner] = u.role if u else None
+        if roles[owner] == "admin":
+            continue
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        if now - mtime > PENDING_MAX_AGE_SECONDS:
+            _drop(p)
+        elif owner == user.id:
+            mine.append((mtime, p))
+    if trim:
+        newest_first = sorted(mine, key=lambda t: (t[0], t[1].name), reverse=True)
+        for _, p in newest_first[PENDING_MAX_PER_USER:]:
+            _drop(p)
+
+
+async def _save_capped(file: UploadFile, dest: Path, limit: int) -> bool:
+    """Copy ``file`` to ``dest`` in chunks, never reading past ``limit`` plus one
+    byte. False when it is bigger than ``limit``."""
+    size = 0
+    with open(dest, "wb") as out:
+        while True:
+            chunk = await file.read(min(_UPLOAD_CHUNK, limit + 1 - size))
+            if not chunk:
+                return True
+            size += len(chunk)
+            if size > limit:
+                return False
+            out.write(chunk)
+
+
+def _read_capped_table(path: Path, max_rows: int) -> tuple[pd.DataFrame, str]:
+    """Load a non-admin's upload: 400 if unreadable or without a data row, 413
+    if it has more than ``max_rows`` rows."""
+    try:
+        df, delimiter = load_input(path, detect_delimiter(path))
+    except Exception:
+        raise HTTPException(400, "That file could not be read as a CSV or TSV.") from None
+    if len(df.columns) == 0 or len(df) == 0:
+        raise HTTPException(400, "That file has no data rows.")
+    if len(df) > max_rows:
+        raise HTTPException(413, f"That file has more than {max_rows} rows. "
+                                 "Split it or remove rows you don't need.")
+    return df, delimiter
+
+
+@app.post("/api/sessions/parse-file")
+async def parse_file(file: UploadFile = File(...), user=Depends(_may_create)):
+    """Upload a CSV/TSV, return columns + preview. File stored in /tmp.
+
+    A non-admin's upload is capped (size, rows), bound to them and tidied up
+    (see ``_sweep_pending``); an admin's is as it always was."""
     filename = _safe_filename(file.filename or "") or "upload.csv"
-    tmp_path = _TMP / f"{uuid.uuid4().hex}_{filename}"
-    tmp_path.write_bytes(content)
-    delimiter = detect_delimiter(tmp_path)
-    df, delimiter = load_input(tmp_path, delimiter)
+    stem = f"u{user.id}-" if user is not None else ""
+    tmp_path = _TMP / f"{stem}{uuid.uuid4().hex}_{filename}"
+    if user is None or user.role == "admin":
+        content = await file.read()
+        tmp_path.write_bytes(content)
+        delimiter = detect_delimiter(tmp_path)
+        df, delimiter = load_input(tmp_path, delimiter)
+    else:
+        cfg = selfservice.settings()
+        done = False
+        try:
+            await run_in_threadpool(_sweep_pending, user)
+            if not await _save_capped(file, tmp_path, cfg.max_upload_mb * 1024 * 1024):
+                raise HTTPException(413, f"That file is over {cfg.max_upload_mb} MB. "
+                                         "Split it or remove columns you don't need.")
+            df, delimiter = await run_in_threadpool(_read_capped_table, tmp_path, cfg.max_rows)
+            await run_in_threadpool(_sweep_pending, user, True)
+            done = True
+        finally:
+            if not done:
+                _drop(tmp_path)
     return {
         "filename": filename,
         "delimiter": delimiter,
@@ -269,7 +469,6 @@ async def parse_file(file: UploadFile = File(...)):
         "total_rows": len(df),
         "tmp_path": str(tmp_path),
     }
-
 
 
 class CreateSessionRequest(BaseModel):
@@ -307,15 +506,16 @@ class CreateSessionRequest(BaseModel):
     review_spotcheck_rate: float = 0.1
 
 
-@app.post("/api/sessions")
-def create_session(req: CreateSessionRequest, admin=Depends(require_admin)):
-    # Everything is validated before the first side effect (mkdir / move).
-    if not SLUG_RE.fullmatch(req.session_name):
-        raise HTTPException(400, "session_name must contain only letters, digits, '-' or '_'.")
+def _upload_source(req: CreateSessionRequest,
+                   uploader: userdb.User | None = None) -> tuple[Path, str]:
+    """(the uploaded file, the safe original file name), or 400. With
+    ``uploader`` the file must be one that user's parse-file wrote."""
     # tmp_path must be a file parse-file wrote: a direct child of the upload dir.
     try:
         src = Path(req.tmp_path).resolve()
         is_upload = src.parent == _TMP.resolve() and src.is_file()
+        if is_upload and uploader is not None:
+            is_upload = _pending_owner(src) == uploader.id
     except (OSError, ValueError, RuntimeError):
         is_upload = False
     if not is_upload:
@@ -323,6 +523,17 @@ def create_session(req: CreateSessionRequest, admin=Depends(require_admin)):
     filename = _safe_filename(req.original_filename)
     if filename in ("", ".", ".."):
         raise HTTPException(400, "Invalid original file name.")
+    return src, filename
+
+
+@app.post("/api/sessions")
+def create_session(req: CreateSessionRequest, admin=Depends(_may_create)):
+    if admin is not None and admin.role != "admin":
+        return _create_self_service(req, admin)
+    # Everything is validated before the first side effect (mkdir / move).
+    if not SLUG_RE.fullmatch(req.session_name):
+        raise HTTPException(400, "session_name must contain only letters, digits, '-' or '_'.")
+    src, filename = _upload_source(req)
     sess_path = session_dir(req.session_name)
     if hosted_mode() and sess_path.exists():
         raise HTTPException(409, f"A session named '{req.session_name}' already exists.")
@@ -389,6 +600,98 @@ def create_session(req: CreateSessionRequest, admin=Depends(require_admin)):
     return {"session_name": req.session_name}
 
 
+def _undo_self_service_create(name: str, owner_id: int, src: Path, dest: Path,
+                              sess_path: Path, *, moved: bool, made_dir: bool,
+                              was_member: bool) -> None:
+    """Undo a failed self-service create: the owner row and membership (one
+    transaction, first, so the slot is never stranded), the moved upload (back
+    where parse-file left it, so it can be used again) and the folder. Each step
+    is independent: a failure is logged (the step and the error type only, never
+    the body) and the rest still run. Never raises, so the request reports the
+    original error."""
+    try:
+        userdb.release_session_slot(name, owner_id, keep_membership=was_member)
+    except Exception as e:
+        logger.error("Could not release the slot of failed session %s (%s); "
+                     "its owner row may remain", name, type(e).__name__)
+    if moved:
+        try:
+            shutil.move(str(dest), str(src))
+        except Exception as e:
+            logger.warning("Could not return the upload of failed session %s (%s)",
+                           name, type(e).__name__)
+    if made_dir:
+        try:
+            shutil.rmtree(sess_path)
+        except Exception as e:
+            logger.warning("Could not remove the folder of failed session %s (%s)",
+                           name, type(e).__name__)
+        if sess_path.exists():
+            logger.warning("The folder of failed session %s was left behind", name)
+
+
+def _create_self_service(req: CreateSessionRequest, user: userdb.User) -> dict:
+    """A non-admin's own session (HELIX_OPEN_SIGNUP on; ``_may_create`` checked it).
+
+    The typed name becomes ``u<id>-<slug>``, the body is clamped to the field
+    allow-list and the outbound rules are strict. The owner's slot is claimed
+    atomically before anything is written, so two simultaneous requests cannot
+    both take the last one; any failure after the claim undoes it.
+    """
+    limit = selfservice.settings().max_sessions
+    try:
+        name = selfservice.session_name_for(user.id, req.session_name)
+        body = selfservice.clamp_for_self_service(req.model_dump(), owner_name=user.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    src, filename = _upload_source(req, user)
+    shown = selfservice.display_name(name)
+    taken = HTTPException(409, f"You already have a session named '{shown}'.")
+    if userdb.owner_of(name) is not None or session_dir(name).exists():
+        raise taken
+    if userdb.get_user(user.id) is None:
+        raise HTTPException(403, "Your account was not found")
+    was_member = userdb.is_member(name, user.id)
+    if not userdb.claim_session_slot(name, user.id, limit):
+        if userdb.owner_of(name) is not None:
+            raise taken
+        raise HTTPException(409, f"You already have {userdb.count_owned(user.id)} of {limit} "
+                            "sessions. Delete one to create another.")
+
+    sess_path = session_dir(name)
+    dest = input_copy_path(name, filename)
+    made_dir = moved = False
+    try:
+        try:
+            kbs = [KBConfig(**k) for k in body.pop("kbs")]
+            # the session's own uploaded context, never a folder from the body
+            body["context_folder"] = str(sess_path / "context")
+            cfg = SessionConfig(**body, kbs=kbs, session_name=name, input_path=str(dest))
+        except ValidationError as e:
+            raise HTTPException(400, _safe_validation_error(e))
+        try:
+            selfservice.check_self_service_config(cfg)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        sess_path.mkdir(parents=True)
+        made_dir = True
+        shutil.move(str(src), str(dest))
+        moved = True
+        cfg.save(session_config_path(name))
+        df, _ = load_input(dest, cfg.delimiter)
+        with _WRITE_LOCK:
+            init_output(_out(name, user), df, [k.name for k in kbs], cfg.annotator)
+    except BaseException as e:
+        _undo_self_service_create(name, user.id, src, dest, sess_path,
+                                  moved=moved, made_dir=made_dir, was_member=was_member)
+        if isinstance(e, HTTPException) or not isinstance(e, Exception):
+            raise
+        # Never echo str(e): it may hold the body (secrets).
+        logger.warning("Creating session %s failed (%s)", name, type(e).__name__)
+        raise HTTPException(400, f"Could not create the session ({type(e).__name__})") from None
+    return {"session_name": name}
+
+
 @app.get("/api/sessions/{name}")
 def get_session(name: str, user=Depends(session_access)):
     cfg = _load_cfg(name)
@@ -396,23 +699,60 @@ def get_session(name: str, user=Depends(session_access)):
     return mask_session(cfg)
 
 
-@app.put("/api/sessions/{name}")
-def update_session(name: str, body: dict = Body(...), admin=Depends(require_admin)):
-    existing = _load_cfg(name)
-    # Blank secrets keep the stored value while the address is unchanged.
-    body = merge_secrets(body, existing)
-    # The input file and the name are fixed at creation; a PUT cannot repoint
-    # the session at another file (or another session's folder).
-    body["session_name"] = name
-    body["input_path"] = existing.input_path
-    _check_context_folder(body.get("context_folder"), name)
+def _self_service_update(name: str, body: dict, existing: SessionConfig,
+                         user: userdb.User) -> SessionConfig:
+    """The owner's edit of their self-service session: the body is clamped to the
+    field allow-list and laid over the stored config (which keeps everything the
+    owner may not set), secrets are merged, then the strict checks run."""
     try:
-        cfg = SessionConfig(**body)
+        clamped = selfservice.clamp_for_self_service(body, owner_name=user.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    merged = existing.model_dump()
+    # A key left out of the body counts as blank, so merge_secrets reuses the
+    # stored one only while it still goes to the same LLM.
+    merged["llm_api_key"] = None
+    merged.update(clamped)
+    merged["context_folder"] = str(session_dir(name) / "context")
+    merged = merge_secrets(merged, existing)
+    merged["session_name"] = name
+    merged["input_path"] = existing.input_path
+    try:
+        cfg = SessionConfig(**merged)
     except ValidationError as e:
         raise HTTPException(400, _safe_validation_error(e))
     except Exception as e:
         raise HTTPException(400, f"Could not save session ({type(e).__name__})")
-    _check_hosted_urls(cfg)
+    try:
+        selfservice.check_self_service_config(cfg)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    _check_hosted_urls(cfg, OutboundPolicy(strict=True, owner_id=user.id))
+    return cfg
+
+
+@app.put("/api/sessions/{name}")
+def update_session(name: str, body: dict = Body(...), admin=Depends(session_owner_access)):
+    existing = _load_cfg(name)
+    if admin is not None and admin.role != "admin":
+        # session_owner_access: an annotator who owns this self-service session
+        cfg = _self_service_update(name, body, existing, admin)
+    else:
+        # Blank secrets keep the stored value while the address is unchanged.
+        body = merge_secrets(body, existing)
+        # The input file and the name are fixed at creation; a PUT cannot repoint
+        # the session at another file (or another session's folder).
+        body["session_name"] = name
+        body["input_path"] = existing.input_path
+        _check_context_folder(body.get("context_folder"), name)
+        try:
+            cfg = SessionConfig(**body)
+        except ValidationError as e:
+            raise HTTPException(400, _safe_validation_error(e))
+        except Exception as e:
+            raise HTTPException(400, f"Could not save session ({type(e).__name__})")
+        # a self-service session keeps its strict rules when an admin saves it
+        _check_hosted_urls(cfg, policy_for(name))
     try:
         cfg.save(session_config_path(name))
         df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
@@ -426,10 +766,20 @@ def update_session(name: str, body: dict = Body(...), admin=Depends(require_admi
     return {"ok": True}
 
 
-@app.post("/api/sessions/{name}/context", dependencies=[Depends(require_admin)])
-async def upload_context(name: str, file: UploadFile = File(...)):
-    """Upload a .zip of <doc_id>.txt files as this session's context folder."""
+@app.post("/api/sessions/{name}/context")
+async def upload_context(name: str, file: UploadFile = File(...),
+                         user=Depends(session_owner_access)):
+    """Upload a .zip of <doc_id>.txt files as this session's context folder.
+    An admin may send up to 50 MB; a self-service owner up to their limit."""
     cfg = _load_cfg(name)
+    limit, shown = MAX_CONTEXT_UPLOAD, "50"
+    unpack: dict[str, int] = {}          # admins: extract_context_zip's own limits
+    if user is not None and user.role != "admin":
+        mb = selfservice.settings().max_context_mb
+        limit, shown = mb * 1024 * 1024, str(mb)
+        # Bound what a small zip can unpack to: ten times the upload cap.
+        unpack = {"max_total_bytes": CONTEXT_UNPACK_FACTOR * limit,
+                  "max_members": SELF_CONTEXT_MAX_MEMBERS}
     tmp = _TMP / f"{uuid.uuid4().hex}_ctx.zip"
     try:
         size = 0
@@ -439,13 +789,13 @@ async def upload_context(name: str, file: UploadFile = File(...)):
                 if not chunk:
                     break
                 size += len(chunk)
-                if size > MAX_CONTEXT_UPLOAD:
-                    raise HTTPException(413, "Context zip is larger than 50 MB.")
+                if size > limit:
+                    raise HTTPException(413, f"Context zip is larger than {shown} MB.")
                 out.write(chunk)
         dest = session_dir(name) / "context"
 
         def _finish() -> int:
-            n = extract_context_zip(tmp, dest)
+            n = extract_context_zip(tmp, dest, **unpack)
             cfg.context_folder = str(dest)
             cfg.save(session_config_path(name))
             return n
@@ -466,20 +816,58 @@ def llm_default_prompt():
     return {"prompt": DEFAULT_SYSTEM_PROMPT}
 
 
-@app.delete("/api/sessions/{name}", dependencies=[Depends(require_admin)])
-def delete_session(name: str):
+@app.delete("/api/sessions/{name}")
+def delete_session(name: str, user=Depends(session_owner_access)):
     path = session_dir(_require_session_name(name))
     with _WRITE_LOCK:   # no save can log a decision between the check and the delete
         if not path.exists():
+            if auth_enabled() and userdb.owner_of(name) is not None:
+                # a stranded slot: the folder is gone but the owner row is not
+                return _clear_stranded(name, user)
             raise HTTPException(404, "Session not found")
-        if auth_enabled() and decisions.has_decisions(name):
-            raise HTTPException(409, "This session has logged decisions and cannot be deleted")
-        if auth_enabled() and decisions.has_adjudications(name):
-            raise HTTPException(409, "This session has adjudications and cannot be deleted")
-        shutil.rmtree(path)
+        if user is not None and user.role != "admin":
+            # session_owner_access: the owner of this self-service session. Their
+            # own logged work goes with it; anyone else's needs an admin.
+            ask_admin = HTTPException(409, "Ask an admin to delete this session")
+            if not decisions.only_user_logged(name, user.id):
+                raise ask_admin
+            # The history first, re-checked in its own transaction: if the folder
+            # then fails to go, the owner can simply delete again.
+            try:
+                decisions.delete_history(name, only_user=user.id)
+            except ValueError:
+                raise ask_admin from None
+            shutil.rmtree(path)
+        else:
+            if auth_enabled() and decisions.has_decisions(name):
+                raise HTTPException(409,
+                                    "This session has logged decisions and cannot be deleted")
+            if auth_enabled() and decisions.has_adjudications(name):
+                raise HTTPException(409, "This session has adjudications and cannot be deleted")
+            shutil.rmtree(path)
         if auth_enabled():
             userdb.delete_memberships_for_session(name)
+            userdb.delete_owner(name)   # no-op for an admin-made session
             invites.forget_session(name)
+    return {"ok": True}
+
+
+def _clear_stranded(name: str, user: userdb.User | None) -> dict:
+    """Free the slot of a self-service session whose folder is gone (the owner
+    row would otherwise count against its owner's quota for ever). The owner
+    may do it under the same rule as a delete (their own logged work goes, and
+    anyone else's needs an admin); an admin may always, and the log is kept."""
+    if user is not None and user.role != "admin":
+        ask_admin = HTTPException(409, "Ask an admin to delete this session")
+        if not decisions.only_user_logged(name, user.id):
+            raise ask_admin
+        try:
+            decisions.delete_history(name, only_user=user.id)
+        except ValueError:
+            raise ask_admin from None
+    userdb.delete_memberships_for_session(name)
+    userdb.delete_owner(name)
+    invites.forget_session(name)
     return {"ok": True}
 
 
@@ -593,6 +981,7 @@ def _read_context(folder: Path, doc_id: str) -> str | None:
 
 
 @app.get("/api/sessions/{name}/rows/{idx}")
+@_caller_limited
 def get_row(name: str, idx: int, user=Depends(session_access)):
     cfg = _load_cfg(name)
     df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
@@ -623,8 +1012,10 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
         if debug_gold and cfg.kbs:
             gold_kb = cfg.kbs[0]
 
+            gold_policy = policy_for(name)
+
             def _kb_entity(cid: str):
-                return fetch_entity(gold_kb, cid)
+                return fetch_entity(gold_kb, cid, **_strict_kw(gold_policy))
 
             debug_gold_info = build_gold_report(debug_gold, _kb_entity)
 
@@ -955,6 +1346,7 @@ def _pick_best(dense: list, lexical: list, entity_type: str, threshold: float):
 
 
 @app.get("/api/sessions/{name}/kb/{kb_name}/entity/{entity_id:path}")
+@_caller_limited
 def lookup_entity(name: str, kb_name: str, entity_id: str, user=Depends(session_access)):
     """Resolve a manually typed id against the KB index.
 
@@ -971,14 +1363,19 @@ def lookup_entity(name: str, kb_name: str, entity_id: str, user=Depends(session_
     if not eid:
         raise HTTPException(400, "Empty entity id")
 
+    policy = policy_for(name)
     try:
-        ent = fetch_entity(kb, eid)
+        ent = fetch_entity(kb, eid, **_strict_kw(policy))
+    except limits.LimitExceeded as exc:
+        raise HTTPException(429, str(exc))
     except UnsafeURLError as exc:
         raise HTTPException(400, str(exc))
     except requests.RequestException as exc:
-        raise HTTPException(502, f"KB unreachable: {exc}")
+        raise HTTPException(502, _call_error(exc, user, policy, GENERIC_KB_CALL_ERROR,
+                                             f"KB unreachable: {exc}"))
     except ValueError as exc:
-        raise HTTPException(502, f"KB error: {exc}")
+        raise HTTPException(502, _call_error(exc, user, policy, GENERIC_KB_CALL_ERROR,
+                                             f"KB error: {exc}"))
 
     if ent is None:
         return {"found": False, "id": eid,
@@ -1007,10 +1404,12 @@ def _require_unchanged(name: str, cfg: SessionConfig) -> None:
 
 
 @app.post("/api/sessions/{name}/auto-annotate")
+@_caller_limited
 def auto_annotate_session(name: str, skip_annotated: bool = True,
                           user=Depends(annotator_access)):
     """Automatically pick and save the best candidate for every unannotated row."""
     cfg = _load_cfg(name)
+    pkw = _strict_kw(policy_for(name))
     df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
     kb_names = [k.name for k in cfg.kbs]
     out_path = _out(name, user)
@@ -1049,14 +1448,18 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
                 try:
                     d_cfg = KBConfig(**{**kb_cfg.model_dump(),
                                         "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/dense")})
-                    dense_cands = KBClient(d_cfg).query(label)
+                    dense_cands = KBClient(d_cfg, **pkw).query(label)
+                except limits.LimitExceeded as e:
+                    raise HTTPException(429, str(e))      # no per-row error channel
                 except Exception as e:
                     logger.warning("Dense search failed KB '%s' row %d: %s", kb_cfg.name, idx, e)
             if kb_cfg.enable_lexical:
                 try:
                     l_cfg = KBConfig(**{**kb_cfg.model_dump(),
                                         "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/lexical")})
-                    lexical_cands = KBClient(l_cfg).query(label)
+                    lexical_cands = KBClient(l_cfg, **pkw).query(label)
+                except limits.LimitExceeded as e:
+                    raise HTTPException(429, str(e))
                 except Exception as e:
                     logger.warning("Lexical search failed KB '%s' row %d: %s", kb_cfg.name, idx, e)
 
@@ -1091,27 +1494,49 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
 
 
 # Reranker instances are reused across requests (keeps the Anthropic client +
-# prompt cache warm). Keyed by every constructor argument.
+# prompt cache warm). Keyed by every constructor argument; least recently used
+# first (a dict keeps insertion order: a hit is moved to the end), at most
+# RERANKER_CACHE_SIZE of them (an evicted one's client is closed).
+RERANKER_CACHE_SIZE = 64
 _RERANKERS: dict[tuple, LLMReranker] = {}
+_RERANKERS_LOCK = threading.Lock()
 
 
 def _get_reranker(model: str, top_n: int, prompt: str | None, api_key: str | None,
                   provider: str = "anthropic", base_url: str | None = None,
-                  cache_only: bool = False) -> LLMReranker:
-    if base_url and hosted_mode():
+                  cache_only: bool = False, policy: OutboundPolicy = ADMIN) -> LLMReranker:
+    if base_url and (hosted_mode() or policy.strict):
         # Same outbound guard as KB URLs; a blocked URL degrades like any
         # other re-rank failure instead of a 500.
         try:
-            check_outbound_url(base_url)      # kept as typed: the key rule compares it
+            check_outbound_url(base_url, strict=policy.strict)  # kept as typed: the key rule compares it
         except UnsafeURLError as e:
-            raise LLMRerankError(f"llm_base_url: {e}") from e
-    key = (provider, base_url or "", model, top_n, prompt or "", api_key or "", cache_only)
-    if key not in _RERANKERS:
-        _RERANKERS[key] = LLMReranker(
-            model=model, top_n=top_n, system_prompt=prompt, api_key=api_key or None,
-            provider=provider, base_url=base_url or None, cache_only=cache_only,
-        )
-    return _RERANKERS[key]
+            raise LLMRerankError(f"llm_base_url: {e}", public=True) from e
+    allow_server_key = not policy.strict     # self-service: the session's own key only
+    # the policy is in the key: a self-service reranker counts its calls against
+    # its own owner, and is never an admin one
+    key = (provider, base_url or "", model, top_n, prompt or "", api_key or "", cache_only,
+           allow_server_key, policy)
+    evicted: list[LLMReranker] = []
+    with _RERANKERS_LOCK:
+        reranker = _RERANKERS.pop(key, None)
+        if reranker is not None:
+            _RERANKERS[key] = reranker          # now the most recently used
+        else:
+            reranker = LLMReranker(
+                model=model, top_n=top_n, system_prompt=prompt, api_key=api_key or None,
+                provider=provider, base_url=base_url or None, cache_only=cache_only,
+                allow_server_key=allow_server_key, policy=policy,
+            )
+            _RERANKERS[key] = reranker
+            while len(_RERANKERS) > RERANKER_CACHE_SIZE:
+                evicted.append(_RERANKERS.pop(next(iter(_RERANKERS))))
+    for old in evicted:
+        try:
+            old.close()
+        except Exception:  # pragma: no cover
+            pass
+    return reranker
 
 
 def _fuse_candidates(dense, lexical):
@@ -1133,10 +1558,13 @@ class CandidateRequest(BaseModel):
 
 
 @app.post("/api/sessions/{name}/candidates")
+@_caller_limited
 def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access)):
   _require_session_name(name)
   with metrics.timer("candidates", name, kb=req.kb_name, mlen=len(req.label or "")):
     cfg = _load_cfg(name)
+    policy = policy_for(name)
+    pkw = _strict_kw(policy)
     kb_cfg = next((k for k in cfg.kbs if k.name == req.kb_name), None)
     if not kb_cfg:
         raise HTTPException(404, f"KB '{req.kb_name}' not found")
@@ -1153,27 +1581,29 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
         try:
             dense_cfg = KBConfig(**{**kb_cfg.model_dump(), "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/dense")})
             with metrics.timer("retrieval.dense", name, kb=req.kb_name):
-                dense_cands = KBClient(dense_cfg).query(req.label)
+                dense_cands = KBClient(dense_cfg, **pkw).query(req.label)
         except UnsafeURLError as e:
             logger.warning("Dense search blocked for KB '%s': %s", req.kb_name, e)
             kb_error = f"KB '{req.kb_name}' blocked: {e}"
             retrieval_errors["dense"] = kb_error
         except Exception as e:
             logger.warning("Dense search failed for KB '%s': %s", req.kb_name, e)
-            retrieval_errors["dense"] = str(e) or type(e).__name__
+            retrieval_errors["dense"] = _call_error(e, user, policy, GENERIC_KB_CALL_ERROR,
+                                                    str(e) or type(e).__name__)
 
     if req.enable_lexical:
         try:
             lex_cfg = KBConfig(**{**kb_cfg.model_dump(), "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/lexical")})
             with metrics.timer("retrieval.lexical", name, kb=req.kb_name):
-                lexical_cands = KBClient(lex_cfg).query(req.label)
+                lexical_cands = KBClient(lex_cfg, **pkw).query(req.label)
         except UnsafeURLError as e:
             logger.warning("Lexical search blocked for KB '%s': %s", req.kb_name, e)
             kb_error = f"KB '{req.kb_name}' blocked: {e}"
             retrieval_errors["lexical"] = kb_error
         except Exception as e:
             msg = str(e)
-            retrieval_errors["lexical"] = msg or type(e).__name__
+            retrieval_errors["lexical"] = _call_error(e, user, policy, GENERIC_KB_CALL_ERROR,
+                                                      msg or type(e).__name__)
             if "503" in msg or "lexical index not initialised" in msg.lower():
                 logger.warning(
                     "Lexical search is disabled on the KB server for KB '%s' — "
@@ -1193,7 +1623,7 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
                 reranker = _get_reranker(
                     cfg.llm_model, cfg.llm_top_n, cfg.llm_prompt, cfg.llm_api_key,
                     provider=cfg.llm_provider, base_url=cfg.llm_base_url,
-                    cache_only=cfg.llm_cache_only,
+                    cache_only=cfg.llm_cache_only, **pkw,
                 )
                 with metrics.timer("rerank.llm", name, provider=cfg.llm_provider, model=cfg.llm_model):
                     result = reranker.rank(req.label, req.context, fused)
@@ -1201,7 +1631,7 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
             except LLMRerankError as e:
                 # Graceful degradation — annotator still sees retrieval results.
                 logger.warning("LLM re-rank failed for KB '%s': %s", req.kb_name, e)
-                llm = {"error": str(e)}
+                llm = {"error": _call_error(e, user, policy, GENERIC_LLM_CALL_ERROR, str(e))}
 
     return {
         "dense_candidates":   _serialize_candidates(dense_cands),
@@ -1224,9 +1654,66 @@ class GraphTestRequest(BaseModel):
     session_name: str | None = None   # reuse that session's stored password if unchanged
 
 
-@app.post("/api/graph/test", dependencies=[Depends(require_admin)])
-def graph_test(req: GraphTestRequest):
-    """Check a Neo4j connection before saving it. Never raises; returns ok/error."""
+# What a non-admin sees when a connection test fails in a way the code did not design.
+GENERIC_KB_TEST_ERROR = ("Couldn't connect to your search server. "
+                         "Check the address and the authorization header.")
+GENERIC_GRAPH_TEST_ERROR = "Couldn't connect to your graph. Check the address, user and password."
+
+# What a non-admin sees when a self-service session's KB, graph or LLM call fails
+# while annotating, in a way the code did not design.
+GENERIC_KB_CALL_ERROR = ("Your search server did not answer as expected. Check that it is "
+                         "running, its address and the authorization header.")
+GENERIC_GRAPH_CALL_ERROR = ("Your graph did not answer as expected. Check that it is running, "
+                            "its address, user and password.")
+GENERIC_LLM_CALL_ERROR = "Re-ranking with your LLM failed. Check its address, model and API key."
+
+# KB client messages the code builds itself (no library or remote-server text in them).
+_DESIGNED_KB_PREFIXES = (limits.TOO_LARGE, limits.TOO_SLOW, kb_client.CANNOT_READ,
+                         "KB redirected to",
+                         "Expected a list at response_path", "request_template did not render")
+
+
+def _test_error(e: Exception, user: userdb.User | None, generic: str,
+                what: str = "Connection test") -> str:
+    """The ``error`` text of a failed connection test (or, through
+    ``_call_error``, of a self-service session's failed call).
+
+    An admin (or auth off) gets ``str(e)`` as always. Anyone else gets it only
+    for the messages this code designed (address refusals, limits, "could not
+    verify", the KB client's own checks, the re-ranker's own messages); any
+    other exception (a library's or the remote server's text) becomes
+    ``generic``, and only its type is logged."""
+    if user is None or user.role == "admin":
+        return str(e)
+    text = str(e)
+    designed = (
+        isinstance(e, (UnsafeURLError, limits.LimitExceeded))
+        or (isinstance(e, GraphError) and not isinstance(e, GraphDriverError))
+        or (isinstance(e, LLMRerankError) and getattr(e, "public", False))
+        or (isinstance(e, ValueError) and text.startswith(_DESIGNED_KB_PREFIXES))
+    )
+    if designed:
+        return text
+    logger.warning("%s failed for user %s (%s)", what, user.id, type(e).__name__)
+    return generic
+
+
+def _call_error(e: Exception, user: userdb.User | None, policy: OutboundPolicy,
+                generic: str, shown: str) -> str:
+    """The error text of a failed KB, graph or LLM call while annotating.
+
+    A self-service session and a non-admin caller: ``_test_error`` (designed
+    messages only, else ``generic``). Otherwise ``shown``, the text given today."""
+    if policy.strict and user is not None and user.role != "admin":
+        return _test_error(e, user, generic, what="A self-service call")
+    return shown
+
+
+@app.post("/api/graph/test")
+def graph_test(req: GraphTestRequest, user=Depends(_may_test)):
+    """Check a Neo4j connection before saving it. Never raises; returns ok/error
+    (a 404, 403 or 429 only from ``_test_policy``, before anything is tried)."""
+    policy = _test_policy(user, req.session_name)
     try:
         graph = fill_graph_secret(req.graph, _existing_or_none(req.session_name))
         conn = GraphConnection(**graph)
@@ -1234,12 +1721,10 @@ def graph_test(req: GraphTestRequest):
         return {"ok": False, "error": _safe_validation_error(e)}
     client = None
     try:
-        client = Neo4jGraphClient.from_connection(conn)
+        client = Neo4jGraphClient.from_connection(conn, **_strict_kw(policy))
         return {"ok": True, "nodes": client.ping()}
-    except GraphError as e:
-        return {"ok": False, "error": str(e)}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": _test_error(e, user, GENERIC_GRAPH_TEST_ERROR)}
     finally:
         if client is not None:
             client.close()
@@ -1251,17 +1736,21 @@ class GraphCandidateRequest(BaseModel):
 
 
 @app.post("/api/sessions/{name}/graph/candidates")
+@_caller_limited
 def graph_candidates(name: str, req: GraphCandidateRequest, user=Depends(session_access)):
     """Individual level — how one mention's candidates connect to each other + neighbors."""
     cfg = _load_cfg(name)
     if not cfg.enable_graph:
         return {"nodes": [], "edges": [], "enabled": False}
     try:
-        result = resolve_graph_client(cfg, _GRAPH_POOL).candidate_graph(req.ids, req.neighbor_limit)
+        policy = policy_for(name)
+        gc = resolve_graph_client(cfg, _GRAPH_POOL, **_strict_kw(policy))
+        result = gc.candidate_graph(req.ids, req.neighbor_limit)
         return {**result.to_dict(), "enabled": True}
-    except GraphError as e:
+    except (GraphError, limits.LimitExceeded) as e:
         logger.warning("Graph candidate query failed: %s", e)
-        return {"nodes": [], "edges": [], "enabled": True, "error": str(e)}
+        return {"nodes": [], "edges": [], "enabled": True,
+                "error": _call_error(e, user, policy, GENERIC_GRAPH_CALL_ERROR, str(e))}
 
 
 class GraphDocumentRequest(BaseModel):
@@ -1269,17 +1758,21 @@ class GraphDocumentRequest(BaseModel):
 
 
 @app.post("/api/sessions/{name}/graph/document")
+@_caller_limited
 def graph_document(name: str, req: GraphDocumentRequest, user=Depends(session_access)):
     """Document level — subgraph among the accepted CUIs, with isolated-pick flags."""
     cfg = _load_cfg(name)
     if not cfg.enable_graph:
         return {"nodes": [], "edges": [], "enabled": False}
     try:
-        result = resolve_graph_client(cfg, _GRAPH_POOL).document_graph(req.cuis)
+        policy = policy_for(name)
+        gc = resolve_graph_client(cfg, _GRAPH_POOL, **_strict_kw(policy))
+        result = gc.document_graph(req.cuis)
         return {**result.to_dict(), "enabled": True}
-    except GraphError as e:
+    except (GraphError, limits.LimitExceeded) as e:
         logger.warning("Graph document query failed: %s", e)
-        return {"nodes": [], "edges": [], "enabled": True, "error": str(e)}
+        return {"nodes": [], "edges": [], "enabled": True,
+                "error": _call_error(e, user, policy, GENERIC_GRAPH_CALL_ERROR, str(e))}
 
 
 class GraphOptimizeRequest(BaseModel):
@@ -1287,19 +1780,27 @@ class GraphOptimizeRequest(BaseModel):
     kb_name: str
 
 
-def _retrieve_fused(kb_cfg: KBConfig, label: str):
-    """Dense + lexical candidates for a label, fused (mirrors get_candidates)."""
+def _retrieve_fused(kb_cfg: KBConfig, label: str, policy: OutboundPolicy = ADMIN):
+    """Dense + lexical candidates for a label, fused (mirrors get_candidates).
+
+    A self-service call limit is raised (``LimitExceeded``), not swallowed:
+    the callers have no per-mention error channel and answer 429."""
+    pkw = _strict_kw(policy)
     dense, lexical = [], []
     if kb_cfg.enable_dense:
         try:
             dcfg = KBConfig(**{**kb_cfg.model_dump(), "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/dense")})
-            dense = KBClient(dcfg).query(label)
+            dense = KBClient(dcfg, **pkw).query(label)
+        except limits.LimitExceeded:
+            raise
         except Exception as e:
             logger.warning("optimize: dense failed for %r: %s", label, e)
     if kb_cfg.enable_lexical:
         try:
             lcfg = KBConfig(**{**kb_cfg.model_dump(), "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/lexical")})
-            lexical = KBClient(lcfg).query(label)
+            lexical = KBClient(lcfg, **pkw).query(label)
+        except limits.LimitExceeded:
+            raise
         except Exception as e:
             if "503" not in str(e):
                 logger.warning("optimize: lexical failed for %r: %s", label, e)
@@ -1326,13 +1827,27 @@ def _saved_pins(out_df, idxs, kb: str) -> tuple[dict[int, str], set[int]]:
     return fixed, saved
 
 
+def _limit_as_429(fn):
+    """Run a route body; a self-service call limit hit anywhere in it is 429."""
+    try:
+        return fn()
+    except limits.LimitExceeded as e:
+        raise HTTPException(429, str(e))
+
+
 @app.post("/api/sessions/{name}/graph/optimize")
+@_caller_limited
 def graph_optimize(name: str, req: GraphOptimizeRequest, user=Depends(annotator_access)):
     """Auto-match: break retrieval ties across the document with the graph.
 
     Saved annotations are kept: they anchor the graph but are never returned,
     so the client cannot write a graph pick over an annotator's correction.
+    A self-service call limit is 429 (no per-mention error channel).
     """
+    return _limit_as_429(lambda: _graph_optimize(name, req, user))
+
+
+def _graph_optimize(name: str, req: GraphOptimizeRequest, user):
     cfg = _load_cfg(name)
     if not cfg.enable_graph:
         return {"selections": {}, "enabled": False}
@@ -1349,6 +1864,8 @@ def graph_optimize(name: str, req: GraphOptimizeRequest, user=Depends(annotator_
     same = df.index[df[cfg.doc_id_col].astype(str).str.strip() == doc_id].tolist()
     out_df = load_output(_out(name, user), df, [k.name for k in cfg.kbs])
     fixed, saved = _saved_pins(out_df, same, kb_cfg.name)
+    policy = policy_for(name)
+    pkw = _strict_kw(policy)
 
     # retrieve candidate IDs per unsaved mention (top-N, capped to the LLM/graph budget)
     top_n = max(5, cfg.llm_top_n)
@@ -1361,11 +1878,11 @@ def graph_optimize(name: str, req: GraphOptimizeRequest, user=Depends(annotator_
         labels[int(i)] = label          # saved rows too: same-text mentions must not anchor each other
         if int(i) in saved:
             continue
-        fused = _retrieve_fused(kb_cfg, label)
+        fused = _retrieve_fused(kb_cfg, label, **pkw)
         mention_candidates.append((int(i), [(c.id, c.score) for c in fused[:top_n]]))
 
     try:
-        result = resolve_graph_client(cfg, _GRAPH_POOL).optimize_selection(
+        result = resolve_graph_client(cfg, _GRAPH_POOL, **pkw).optimize_selection(
             mention_candidates, fixed=fixed, pin_threshold=cfg.graph_pin_threshold,
             switch_margin=cfg.graph_switch_margin, labels=labels)
         result["kept_saved"] = len(saved)      # saved annotations Auto-match left untouched
@@ -1379,17 +1896,24 @@ def graph_optimize(name: str, req: GraphOptimizeRequest, user=Depends(annotator_
         return {**result, "enabled": True, "doc_id": doc_id, "kb_name": req.kb_name}
     except GraphError as e:
         logger.warning("Graph optimise failed: %s", e)
-        return {"selections": {}, "enabled": True, "error": str(e)}
+        return {"selections": {}, "enabled": True,
+                "error": _call_error(e, user, policy, GENERIC_GRAPH_CALL_ERROR, str(e))}
 
 
 @app.post("/api/sessions/{name}/graph/optimize-all")
+@_caller_limited
 def graph_optimize_all(name: str, skip_annotated: bool = True,
                        user=Depends(annotator_access)):
     """
     Bulk graph match — run the connection-maximising optimiser over EVERY document
     in the session and write all results in one atomic pass. Already-annotated
-    mentions are pinned (kept) when skip_annotated is true.
+    mentions are pinned (kept) when skip_annotated is true. A self-service call
+    limit is 429, and then nothing is written.
     """
+    return _limit_as_429(lambda: _graph_optimize_all(name, skip_annotated, user))
+
+
+def _graph_optimize_all(name: str, skip_annotated: bool, user):
     cfg = _load_cfg(name)
     if not cfg.enable_graph:
         return {"enabled": False, "error": "Graph is not enabled for this session."}
@@ -1409,10 +1933,13 @@ def graph_optimize_all(name: str, skip_annotated: bool = True,
     docs_done = 0
     edges_before_total = edges_after_total = 0
 
+    policy = policy_for(name)
+    pkw = _strict_kw(policy)
     try:
-        gc = resolve_graph_client(cfg, _GRAPH_POOL)
+        gc = resolve_graph_client(cfg, _GRAPH_POOL, **pkw)
     except GraphError as e:
-        return {"enabled": True, "error": str(e)}
+        return {"enabled": True,
+                "error": _call_error(e, user, policy, GENERIC_GRAPH_CALL_ERROR, str(e))}
 
     # Retrieval and graph queries are slow, so they run without the write lock,
     # against a snapshot of the layer. Saves made meanwhile are checked for below.
@@ -1438,7 +1965,7 @@ def graph_optimize_all(name: str, skip_annotated: bool = True,
             label = str(df.at[i, cfg.label_column] or "").strip()
             if not label:
                 continue
-            fused = _retrieve_fused(kb_cfg, label)
+            fused = _retrieve_fused(kb_cfg, label, **pkw)
             mention_candidates.append((int(i), [(c.id, c.score) for c in fused[:top_n]]))
 
         if not mention_candidates:
@@ -1447,7 +1974,8 @@ def graph_optimize_all(name: str, skip_annotated: bool = True,
             res = gc.optimize_selection(mention_candidates, fixed=fixed, pin_threshold=cfg.graph_pin_threshold,
                                         switch_margin=cfg.graph_switch_margin, labels=labels)
         except GraphError as e:
-            return {"enabled": True, "error": str(e), "documents": docs_done}
+            return {"enabled": True, "documents": docs_done,
+                    "error": _call_error(e, user, policy, GENERIC_GRAPH_CALL_ERROR, str(e))}
         metrics.record_graph(
             name, doc=str(doc_id), mentions=len(mention_candidates),
             nodes=res.get("nodes_queried", 0), edges=res.get("edges_found", 0),
@@ -1558,18 +2086,19 @@ def _safe_validation_error(e: ValidationError) -> str:
     )
 
 
-@app.post("/api/kb/test", dependencies=[Depends(require_admin)])
-def test_kb(req: TestKBRequest):
+@app.post("/api/kb/test")
+def test_kb(req: TestKBRequest, user=Depends(_may_test)):
+    policy = _test_policy(user, req.session_name)
     try:
         try:
             kb_dict = fill_kb_secret(req.kb_config, _existing_or_none(req.session_name))
             kb_cfg = KBConfig(**kb_dict)
         except ValidationError as e:
             return {"ok": False, "error": _safe_validation_error(e)}
-        cands = KBClient(kb_cfg).query(req.label)
+        cands = KBClient(kb_cfg, policy=policy).query(req.label)
         return {"ok": True, "candidates": _serialize_candidates(cands)}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": _test_error(e, user, GENERIC_KB_TEST_ERROR)}
 
 
 # ── performance tracking (latency + memory) ───────────────────────────────────

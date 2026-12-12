@@ -120,9 +120,12 @@ def test_non_member_gets_404_on_every_flow_endpoint(world, as_user, method, path
 
 def test_session_list_is_filtered_to_memberships(world, as_user):
     _make_session(world["root"], "s2")
-    assert as_user(world["alice"]).get("/api/sessions").json() == {"sessions": ["s1"]}
-    assert as_user(world["eve"]).get("/api/sessions").json() == {"sessions": []}
-    assert as_user(world["admin"]).get("/api/sessions").json() == {"sessions": ["s1", "s2"]}
+    assert as_user(world["alice"]).get("/api/sessions").json() == {
+        "sessions": ["s1"], "owned": [], "quota": {"used": 0, "max": 3}}
+    assert as_user(world["eve"]).get("/api/sessions").json() == {
+        "sessions": [], "owned": [], "quota": {"used": 0, "max": 3}}
+    assert as_user(world["admin"]).get("/api/sessions").json() == {
+        "sessions": ["s1", "s2"], "owned": [], "quota": None, "owners": {}}
 
 
 ADMIN_ROUTES = [
@@ -146,7 +149,11 @@ ADMIN_ROUTES = [
 @pytest.mark.parametrize("method,path,kwargs", ADMIN_ROUTES)
 def test_annotator_cannot_create_or_edit_sessions(world, as_user, method, path, kwargs):
     r = getattr(as_user(world["alice"]), method)(path, **kwargs)
-    assert r.status_code == 403
+    # Editing, deleting and the context upload are for the session's owner (or
+    # an admin): anyone else gets the 404 that hides whether the session exists.
+    owner_route = path.endswith("/context") or (
+        path == "/api/sessions/s1" and method in ("put", "delete"))
+    assert r.status_code == (404 if owner_route else 403)
     assert (world["root"] / "s1" / "session.json").exists()
 
 

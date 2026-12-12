@@ -36,7 +36,7 @@ def test_admin_lists_users_with_sessions(admin_client, make_user, make_session):
     rows = {u["email"]: u for u in client.get("/api/admin/users").json()}
     assert rows["ann@x.org"] == {"id": ann.id, "email": "ann@x.org", "name": "ann",
                                  "role": "annotator", "active": True,
-                                 "session_names": ["s1", "s2"]}
+                                 "session_names": ["s1", "s2"], "owned_sessions": 0}
     assert rows["root@x.org"]["session_names"] == []
 
 

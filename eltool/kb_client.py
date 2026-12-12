@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
 import requests
 
+from . import limits, pinning
 from .config import KBConfig
 from .hosting import check_outbound_url
+from .outbound import ADMIN, OutboundPolicy
 from .store import MAX_CELL_CHARS
 
 
@@ -70,16 +73,103 @@ def _raise_on_redirect(resp) -> None:
         raise ValueError(f"KB redirected to {loc}; redirects are not followed")
 
 
-def fetch_entity(cfg: KBConfig, entity_id: str, timeout: float = 10.0) -> dict | None:
+# Bytes read per step when a self-service reply is streamed.
+_CHUNK = 8192
+
+
+# The text when a reply cannot be streamed (so its size cannot be capped).
+CANNOT_READ = "The reply from your server could not be read."
+
+
+def _open(verb: str, url: str, stack: ExitStack, **kw):
+    """Send a self-service request on a session pinned to checked addresses
+    (``pinning.pinned_requests_session``), kept open by ``stack``. There is no
+    other way: whatever stands in for ``requests.get``/``post`` is never used
+    for a self-service call (tests replace ``pinned_requests_session``)."""
+    session = stack.enter_context(pinning.pinned_requests_session(url))
+    return session.request(verb, url, **kw)
+
+
+def _budget(kw: dict) -> float:
+    """The wall-clock budget of one KB call: its ``timeout`` (15 s by default)."""
+    t = kw.get("timeout")
+    if isinstance(t, (tuple, list)):
+        t = max((x for x in t if x is not None), default=None)
+    return float(t) if t else 15.0
+
+
+def _close(resp) -> None:
+    close = getattr(resp, "close", None)
+    if close is not None:
+        close()
+
+
+def _send(verb: str, url: str, policy: OutboundPolicy, **kw):
+    """Send one KB request and return ``(response, json body)``.
+
+    Admin: exactly as before (the reply is read whole); a non-admin caller of
+    an admin-made session counts against their own limits (``limits``).
+    Self-service: the call takes one of the owner's slots and a place under the
+    shared cap and counts against their hour, it connects only to a checked
+    public address of the host, the whole call (connect, reply) must finish
+    within its timeout, and the reply is streamed and dropped once it passes
+    ``max_response_kb``.
+    """
+    if not policy.strict:
+        method = requests.post if verb == "POST" else requests.get
+        with limits.outbound_call(policy):
+            resp = method(url, **kw)
+        return resp, None
+    with limits.outbound_call(policy), ExitStack() as stack:
+        # the deadline ends before the stack closes the reply and the session
+        with pinning.deadline(_budget(kw)) as dl:
+            try:
+                resp = _open(verb, url, stack, stream=True, **kw)
+                stack.callback(_close, resp)
+                _raise_on_redirect(resp)
+                if resp.status_code == 404:
+                    return resp, None
+                resp.raise_for_status()
+                return resp, _read_capped(resp, limits.max_response_bytes(), dl)
+            except Exception as e:
+                if dl.passed():
+                    raise ValueError(limits.TOO_SLOW) from e
+                raise
+
+
+def _read_capped(resp, cap: int, dl: "pinning.CallDeadline | None" = None) -> Any:
+    """The JSON body of a streamed reply, read only up to ``cap`` bytes (and,
+    with ``dl``, only while the call's deadline has not passed)."""
+    try:
+        announced = int((resp.headers or {}).get("Content-Length") or 0)
+    except (TypeError, ValueError):
+        announced = 0
+    if announced > cap:
+        raise ValueError(limits.TOO_LARGE)
+    if not hasattr(resp, "iter_content"):
+        # Not a streamed requests.Response: its size cannot be capped. Refused.
+        raise ValueError(CANNOT_READ)
+    buf = bytearray()
+    for chunk in resp.iter_content(chunk_size=_CHUNK):
+        if dl is not None and dl.passed():
+            raise ValueError(limits.TOO_SLOW)
+        buf += chunk
+        if len(buf) > cap:
+            raise ValueError(limits.TOO_LARGE)
+    return json.loads(bytes(buf))
+
+
+def fetch_entity(cfg: KBConfig, entity_id: str, timeout: float = 10.0,
+                 policy: OutboundPolicy = ADMIN) -> dict | None:
     """Look an id up on the KB's /entity route, sending the KB's headers.
 
     Returns None on 404; raises requests.HTTPError on other errors.
     """
     # The base is checked as configured: the id is escaped and cannot move the host.
-    url = entity_url(check_outbound_url(cfg.endpoint_url), entity_id)
-    url = check_outbound_url(url)
-    resp = requests.get(
-        url,
+    url = entity_url(check_outbound_url(cfg.endpoint_url, strict=policy.strict), entity_id)
+    url = check_outbound_url(url, strict=policy.strict)
+    resp, body = _send(
+        "GET", url, policy,
         headers=json.loads(cfg.headers or "{}"),
         timeout=timeout,
         allow_redirects=False,
@@ -88,13 +178,14 @@ def fetch_entity(cfg: KBConfig, entity_id: str, timeout: float = 10.0) -> dict |
     if resp.status_code == 404:
         return None
     resp.raise_for_status()
-    return resp.json()
+    return body if policy.strict else resp.json()
 
 
 class KBClient:
-    def __init__(self, cfg: KBConfig, timeout: float = 15.0):
+    def __init__(self, cfg: KBConfig, timeout: float = 15.0, policy: OutboundPolicy = ADMIN):
         self.cfg = cfg
         self.timeout = timeout
+        self.policy = policy
 
     def _headers(self) -> dict:
         return json.loads(self.cfg.headers or "{}")
@@ -106,18 +197,22 @@ class KBClient:
         except json.JSONDecodeError as e:
             raise ValueError(f"request_template did not render to valid JSON: {e}") from e
 
-        url = check_outbound_url(self.cfg.endpoint_url)
+        url = check_outbound_url(self.cfg.endpoint_url, strict=self.policy.strict)
         if self.cfg.method == "POST":
-            resp = requests.post(
+            resp, data = _send(
+                "POST",
                 url,
+                self.policy,
                 json=payload,
                 headers=self._headers(),
                 timeout=self.timeout,
                 allow_redirects=False,
             )
         else:
-            resp = requests.get(
+            resp, data = _send(
+                "GET",
                 url,
+                self.policy,
                 params=payload,
                 headers=self._headers(),
                 timeout=self.timeout,
@@ -125,7 +220,8 @@ class KBClient:
             )
         _raise_on_redirect(resp)
         resp.raise_for_status()
-        data = resp.json()
+        if not self.policy.strict:
+            data = resp.json()
 
         candidates_raw = _dotted_get(data, self.cfg.response_path)
         if not isinstance(candidates_raw, list):

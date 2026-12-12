@@ -140,3 +140,38 @@ def annotator_access(name: str, request: Request) -> userdb.User | None:
     if user is not None and user.role == "reviewer":
         raise HTTPException(403, "Reviewers cannot annotate")
     return user
+
+
+def creator_access(request: Request) -> userdb.User | None:
+    """Dependency: may create a session of their own (admin or annotator).
+
+    A reviewer judges others' work and may not. With auth off it passes (None).
+    """
+    if not auth_enabled():
+        return None
+    user = current_user(request)
+    if user is None or user.role not in ("admin", "annotator"):
+        raise HTTPException(403, "Reviewers cannot create sessions")
+    return user
+
+
+def session_owner_access(name: str, request: Request) -> userdb.User | None:
+    """Dependency: an admin, or the owner of self-service session ``name`` who
+    may still create sessions (an annotator: an owner demoted to reviewer is
+    refused, since reviewers judge others' work and own none).
+
+    Anyone else gets 404 whether or not the session exists, so nothing leaks.
+    With auth off it passes (None).
+    """
+    if not isinstance(name, str) or not SLUG_RE.fullmatch(name):
+        raise HTTPException(404, "Session not found")
+    if not auth_enabled():
+        return None
+    user = current_user(request)
+    if user is None:
+        raise HTTPException(404, "Session not found")
+    if user.role == "admin":
+        return user
+    if user.role == "annotator" and userdb.owner_of(name) == user.id:
+        return user
+    raise HTTPException(404, "Session not found")

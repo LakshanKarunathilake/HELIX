@@ -11,7 +11,7 @@ from dataclasses import asdict
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from eltool import decisions, idtoken, invites, userdb
+from eltool import decisions, idtoken, invites, selfservice, userdb
 from eltool.auth import (COOKIE_NAME, clear_login_cookie, current_user, require_admin,
                          session_access, set_login_cookie)
 from eltool.config import SLUG_RE
@@ -92,7 +92,16 @@ class MembershipsRequest(BaseModel):
 
 def _user_json(user: userdb.User) -> dict:
     return {"id": user.id, "email": user.email, "name": user.name, "role": user.role,
-            "active": user.active, "session_names": userdb.sessions_for(user.id)}
+            "active": user.active, "session_names": userdb.sessions_for(user.id),
+            "owned_sessions": userdb.count_owned(user.id)}
+
+
+@router.get("/api/admin/signup",
+            dependencies=[Depends(_auth_mode_only), Depends(require_admin)])
+def signup_status():
+    cfg = selfservice.settings()
+    return {"open_signup": cfg.open_signup, "accounts": userdb.count_users(),
+            "max_accounts": cfg.max_accounts, "signup_sessions": list(cfg.signup_sessions)}
 
 
 @router.get("/api/admin/users",

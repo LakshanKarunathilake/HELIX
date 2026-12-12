@@ -23,16 +23,20 @@ interpolated Cypher injection-safe.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
+import socket
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from eltool import limits
 from eltool.hosting import UnsafeURLError, check_neo4j_uri
+from eltool.outbound import OutboundPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +45,8 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MAX_CANDIDATE_IDS = 200
 MAX_NEIGHBOR_LIMIT = 100
 QUERY_TIMEOUT_SECONDS = 30
+# The most records one self-service query may return (with max_response_kb).
+MAX_STRICT_RECORDS = 50_000
 _NON_ALNUM = re.compile(r"[^0-9a-z]+")
 
 
@@ -164,6 +170,44 @@ class GraphError(RuntimeError):
     """Raised when a graph query cannot be completed; callers degrade gracefully."""
 
 
+def _read_records(result, dl) -> list[dict[str, Any]]:
+    """The records of a self-service query, read while ``dl`` has not passed,
+    and only up to ``MAX_STRICT_RECORDS`` records and ``max_response_kb``
+    (each record counted as its JSON size): past either, ``GraphError(TOO_LARGE)``."""
+    cap = limits.max_response_bytes()
+    out: list[dict[str, Any]] = []
+    size = 0
+    for record in result:
+        if dl.passed():
+            raise GraphError(limits.TOO_SLOW)
+        data = record.data()
+        size += len(json.dumps(data, default=str, ensure_ascii=False).encode("utf-8"))
+        out.append(data)
+        if len(out) > MAX_STRICT_RECORDS or size > cap:
+            raise GraphError(limits.TOO_LARGE)
+    return out
+
+
+def _shutdown_driver_sockets(driver) -> None:
+    """Shut down every socket of ``driver``'s pool (best effort), which wakes a
+    read blocked on one. Used when a self-service query runs out of time."""
+    pool = getattr(driver, "_pool", None)
+    for conns in list((getattr(pool, "connections", None) or {}).values()):
+        for conn in list(conns):
+            raw = getattr(getattr(conn, "socket", None), "_socket", None)
+            if raw is not None:
+                try:
+                    socket.socket.shutdown(raw, socket.SHUT_RDWR)
+                except (OSError, ValueError, TypeError):
+                    pass
+
+
+class GraphDriverError(GraphError):
+    """A GraphError whose text carries the Neo4j driver's own message (host, server
+    error codes). Its text is for an admin and the logs, never for a self-service
+    owner; every other GraphError text is built by this code and is safe to show."""
+
+
 def _ident(value: str, what: str) -> str:
     """Validate a Cypher identifier (label / property / rel type) before interpolation."""
     if not _IDENT_RE.match(value or ""):
@@ -224,7 +268,13 @@ class Neo4jGraphClient:
         schema: GraphSchema | None = None,
         *,
         _use_settings: bool = True,
+        strict: bool = False,
+        owner_id: int | None = None,
     ):
+        # strict: a self-service session's graph (encrypted, public address
+        # only), whose queries count against owner_id's call limits
+        self.strict = strict
+        self.owner_id = owner_id
         if _use_settings:
             settings = load_neo4j_settings()
             self.uri = uri or settings["uri"]
@@ -247,15 +297,19 @@ class Neo4jGraphClient:
         self._closed = False
 
     @classmethod
-    def from_connection(cls, conn) -> "Neo4jGraphClient":
-        """Build a client purely from a session's GraphConnection (no neo4j.yaml)."""
+    def from_connection(cls, conn, policy=None) -> "Neo4jGraphClient":
+        """Build a client purely from a session's GraphConnection (no neo4j.yaml).
+
+        ``policy`` is an ``eltool.outbound.OutboundPolicy`` (default: ADMIN)."""
         schema = GraphSchema(
             node_label=conn.node_label, id_prop=conn.id_prop, rel_type=conn.rel_type,
             rel_prop=conn.rel_prop, name_prop=conn.name_prop,
             rel_include=list(conn.rel_include), rel_exclude=list(conn.rel_exclude),
         )
+        strict = bool(policy and policy.strict)
         return cls(conn.uri, conn.user, conn.password, conn.database, schema,
-                   _use_settings=False)
+                   _use_settings=False, strict=strict,
+                   owner_id=policy.owner_id if strict else None)
 
     def ping(self) -> int:
         """Count nodes with the configured label; proves connectivity + schema."""
@@ -273,30 +327,76 @@ class Neo4jGraphClient:
             except ImportError as e:  # pragma: no cover
                 raise GraphError("neo4j driver not installed (pip install neo4j).") from e
             try:
-                uri = check_neo4j_uri(self.uri)
+                uri = check_neo4j_uri(self.uri, strict=self.strict)
             except UnsafeURLError as e:
                 raise GraphError(str(e)) from e
+            if self.strict:
+                # a self-service graph: connect only to a checked address,
+                # with TLS still verifying the original host name
+                from eltool import pinning
+                try:
+                    # (the pinned driver has its own deadline for opening a
+                    # connection; reads are bounded by _run_strict)
+                    driver = pinning.neo4j_driver_pinned(
+                        uri, (self.user, self.password), connection_timeout=10)
+                except UnsafeURLError as e:
+                    raise GraphError(str(e)) from e
+                except Exception as e:
+                    raise GraphDriverError(f"Could not connect to Neo4j at {self.uri}: {e}") from e
             try:
-                self._driver = GraphDatabase.driver(
-                    uri, auth=(self.user, self.password), connection_timeout=10,
-                )
+                if self.strict:
+                    self._driver = driver
+                else:
+                    self._driver = GraphDatabase.driver(
+                        uri, auth=(self.user, self.password), connection_timeout=10,
+                    )
                 self._driver.verify_connectivity()
             except Exception as e:
                 self._driver = None
-                raise GraphError(f"Could not connect to Neo4j at {self.uri}: {e}") from e
+                raise GraphDriverError(f"Could not connect to Neo4j at {self.uri}: {e}") from e
         return self._driver
 
     def _run(self, cypher: str, **params) -> list[dict[str, Any]]:
-        driver = self._driver_lazy()
-        try:
-            from neo4j import Query
-            query = Query(cypher, timeout=QUERY_TIMEOUT_SECONDS)
-            with driver.session(database=self.database) as sess:
-                return [r.data() for r in sess.run(query, **params)]
-        except GraphError:
-            raise
-        except Exception as e:
-            raise GraphError(f"Cypher query failed: {e}") from e
+        # A self-service graph: each query (with the connect it may need) takes
+        # one of the owner's slots and counts against their hour. Admin: no-op
+        # (a non-admin caller of an admin-made session counts against their
+        # own limits). LimitExceeded is raised as is, never as a GraphError.
+        strict = getattr(self, "strict", False)
+        policy = OutboundPolicy(strict, getattr(self, "owner_id", None))
+        with limits.outbound_call(policy):
+            if not strict:
+                driver = self._driver_lazy()
+                try:
+                    from neo4j import Query
+                    query = Query(cypher, timeout=QUERY_TIMEOUT_SECONDS)
+                    with driver.session(database=self.database) as sess:
+                        return [r.data() for r in sess.run(query, **params)]
+                except GraphError:
+                    raise
+                except Exception as e:
+                    raise GraphDriverError(f"Cypher query failed: {e}") from e
+            return self._run_strict(cypher, params)
+
+    def _run_strict(self, cypher: str, params: dict) -> list[dict[str, Any]]:
+        """A self-service query: the whole of it (connect, query, reading the
+        records) within ``QUERY_TIMEOUT_SECONDS`` of wall-clock time, and the
+        reply cut off past ``MAX_STRICT_RECORDS`` records or ``max_response_kb``."""
+        from eltool import pinning
+        with pinning.deadline(QUERY_TIMEOUT_SECONDS) as dl:
+            # the driver opens its own sockets: cut them when the time is up
+            dl.on_expire(lambda: _shutdown_driver_sockets(self._driver))
+            try:
+                driver = self._driver_lazy()
+                from neo4j import Query
+                query = Query(cypher, timeout=QUERY_TIMEOUT_SECONDS)
+                with driver.session(database=self.database) as sess:
+                    return _read_records(sess.run(query, **params), dl)
+            except Exception as e:
+                if dl.passed():
+                    raise GraphError(limits.TOO_SLOW) from e
+                if isinstance(e, GraphError):
+                    raise
+                raise GraphDriverError(f"Cypher query failed: {e}") from e
 
     def close(self) -> None:
         self._closed = True

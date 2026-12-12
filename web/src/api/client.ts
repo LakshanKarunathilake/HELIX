@@ -1,4 +1,4 @@
-import type { AdminUser, Adjudication, AgreementData, BulkResult, AppInfo, Candidate, DocumentMentions, FeedbackOptions, GraphConnection, GraphData, Invite, InviteCreated, KBConfig, LLMRerank, PanelName, ParsedFile, Progress, Reflection, ReviewData, ReviewRowContext, ReviewSummary, Role, RowData, SessionConfig, User } from '@/types'
+import type { AdminUser, Adjudication, AgreementData, BulkResult, AppInfo, Candidate, DocumentMentions, FeedbackOptions, GraphConnection, GraphData, Invite, InviteCreated, KBConfig, LLMRerank, PanelName, ParsedFile, Progress, Reflection, ReviewData, ReviewRowContext, ReviewSummary, Role, RowData, SessionConfig, SessionList, SignupStatus, User } from '@/types'
 
 const BASE = '/api'
 
@@ -69,6 +69,8 @@ const jsonInit = (method: string, body: unknown): RequestInit => ({
 
 export const listUsers = () => req<AdminUser[]>('/admin/users')
 
+export const getSignup = () => req<SignupStatus>('/admin/signup')
+
 export const patchUser = (id: number, changes: { role?: Role; active?: boolean }) =>
   req<AdminUser>(`/admin/users/${id}`, jsonInit('PATCH', changes))
 
@@ -117,8 +119,7 @@ export const finalExportUrl = (name: string) => `${BASE}${sessionPath(name)}/exp
 
 // ── sessions ────────────────────────────────────────────────────────────────
 
-export const getSessions = () =>
-  req<{ sessions: string[] }>('/sessions').then(r => r.sessions)
+export const getSessions = () => req<SessionList>('/sessions')
 
 export const getInfo = () => req<AppInfo>('/info')
 
@@ -416,3 +417,28 @@ export const snapshotStage = (name: string, stage: string) =>
 
 export const listSnapshots = (name: string) =>
   req<{ stages: string[] }>(`/sessions/${name}/snapshots`).then(r => r.stages)
+
+// ── a self-service owner's edit ──────────────────────────────────────────────
+
+/** What an owner's save sends: only the fields the server accepts from a non-admin (the
+ *  server clamps the body anyway, so nothing else is sent). */
+export interface OwnSessionUpdate {
+  label_column: string
+  info_columns: string[]
+  doc_id_col: string | null
+  kbs: KBConfig[]
+  enable_llm_rerank: boolean
+  llm_provider: string
+  llm_base_url: string | null
+  llm_model: string
+  llm_api_key: string | null
+  enable_graph: boolean
+  graph: GraphConnection | null
+}
+
+export const updateOwnSession = (name: string, body: OwnSessionUpdate) =>
+  req<{ ok: boolean }>(`/sessions/${name}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })

@@ -9,7 +9,7 @@ import json
 import sqlite3
 from dataclasses import dataclass
 
-from eltool import userdb
+from eltool import selfservice, userdb
 from eltool.session import list_sessions
 
 # Only Google sign-in is accepted for now.
@@ -154,6 +154,34 @@ def forget_session(session_name: str) -> None:
         conn.close()
 
 
+def _open_signup_user(conn: sqlite3.Connection, claims: dict, email: str,
+                      uid: str) -> userdb.User | None:
+    """With open sign-up on and room for another account, create an annotator for
+    a verified Google address that has no invite, and add it to the sessions in
+    ``HELIX_SIGNUP_SESSIONS`` that exist. The user and memberships are written in
+    one transaction, started here so the account cap is checked under the write
+    lock. None if sign-up is off or the cap is reached; the caller refuses."""
+    cfg = selfservice.settings()
+    if not cfg.open_signup:
+        return None
+    name = (claims.get("name") or "").strip() or email.split("@")[0]
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if userdb.count_users() >= cfg.max_accounts:
+            conn.rollback()
+            return None
+        user_id = userdb.insert_user(conn, email, name, "annotator", uid)
+        existing = set(list_sessions())
+        conn.executemany(
+            "INSERT OR IGNORE INTO memberships (session_name, user_id) VALUES (?, ?)",
+            [(s, user_id) for s in cfg.signup_sessions if s in existing])
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return userdb.get_user(user_id)
+
+
 def provision(claims: dict) -> userdb.User:
     """The user a verified ID token signs in as, creating or linking the account
     on first sign-in. Raises NotAuthorised for every refusal; a refusal changes
@@ -186,14 +214,17 @@ def provision(claims: dict) -> userdb.User:
             else:
                 row = _pending_for(conn, email)
                 if row is None:
-                    raise NotAuthorised("not_invited")
-                invite = _invite(row)
-                name = (claims.get("name") or "").strip() or email.split("@")[0]
-                with conn:
-                    user_id = userdb.insert_user(conn, email, name, invite.role, uid)
-                    if not _apply_invite(conn, invite, user_id):
-                        raise NotAuthorised("invite_withdrawn")
-                user = userdb.get_user(user_id)
+                    user = _open_signup_user(conn, claims, email, uid)
+                    if user is None:
+                        raise NotAuthorised("not_invited")
+                else:
+                    invite = _invite(row)
+                    name = (claims.get("name") or "").strip() or email.split("@")[0]
+                    with conn:
+                        user_id = userdb.insert_user(conn, email, name, invite.role, uid)
+                        if not _apply_invite(conn, invite, user_id):
+                            raise NotAuthorised("invite_withdrawn")
+                    user = userdb.get_user(user_id)
         except sqlite3.IntegrityError:
             raise NotAuthorised("conflict") from None
         finally:
