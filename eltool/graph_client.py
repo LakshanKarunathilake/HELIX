@@ -288,10 +288,24 @@ class Neo4jGraphClient:
                 uri = check_neo4j_uri(self.uri, strict=self.strict)
             except UnsafeURLError as e:
                 raise GraphError(str(e)) from e
+            if self.strict:
+                # a self-service graph: connect only to a checked address,
+                # with TLS still verifying the original host name
+                from eltool import pinning
+                try:
+                    driver = pinning.neo4j_driver_pinned(
+                        uri, (self.user, self.password), connection_timeout=10)
+                except UnsafeURLError as e:
+                    raise GraphError(str(e)) from e
+                except Exception as e:
+                    raise GraphError(f"Could not connect to Neo4j at {self.uri}: {e}") from e
             try:
-                self._driver = GraphDatabase.driver(
-                    uri, auth=(self.user, self.password), connection_timeout=10,
-                )
+                if self.strict:
+                    self._driver = driver
+                else:
+                    self._driver = GraphDatabase.driver(
+                        uri, auth=(self.user, self.password), connection_timeout=10,
+                    )
                 self._driver.verify_connectivity()
             except Exception as e:
                 self._driver = None

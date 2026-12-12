@@ -9,13 +9,16 @@ itself, in order, without another lookup. Nothing else changes: the URL, the
 the original host name, and certificate verification stays on (the system CA
 bundle that ``requests`` and httpx use by default, i.e. certifi).
 
-Two clients use this, for self-service (strict) sessions only:
+Three clients use this, for self-service (strict) sessions only:
 
 * ``pinned_requests_session`` for the KB (``requests``/urllib3): its pools use
   connection classes whose ``_new_conn`` dials a checked address.
 * ``pinned_httpx_client`` / ``PinnedHTTPTransport`` for the OpenAI-compatible
   LLM (httpx/httpcore): the transport's pool uses a network backend whose
   ``connect_tcp`` dials a checked address.
+* ``neo4j_driver_pinned`` for the graph (the ``neo4j`` driver): its
+  ``resolver`` option answers every connection's host with checked addresses
+  that keep the original host name, which the driver uses for TLS.
 
 Neither follows redirects, and neither reads the server's environment (proxy
 settings, ``.netrc``, CA-bundle variables). Admin calls do not come here.
@@ -329,3 +332,131 @@ def pinned_httpx_client(base_url: str | None, timeout: float, *,
         trust_env=False, transport=transport or PinnedHTTPTransport(),
         event_hooks=event_hooks or {},
     )
+
+
+# ── Neo4j driver ─────────────────────────────────────────────────────────────
+#
+# The driver's own ``resolver`` option is the hook: before every new
+# connection (to the URI's host, and to each router, reader and writer a
+# routing table names) the driver calls it with the unresolved address, and
+# dials what it returns. ``_checked_neo4j_resolver`` looks the host up once,
+# needs every address in the answer to be public, and returns those addresses
+# as ``ResolvedAddress`` objects that carry the ORIGINAL host name. The driver
+# then passes them through its own ``getaddrinfo`` (an IP literal answers as
+# itself, no DNS) and keeps that host name, which it uses as ``server_hostname``
+# for TLS: SNI and the certificate's host-name check stay on the original name,
+# and the driver's verifying context (system CAs, ``check_hostname``) is used
+# as is. ``+ssc`` keeps the driver's own no-verification context.
+#
+# The driver internals this relies on are checked before each driver is made
+# (and the driver's settings after), so a driver upgrade that changed them
+# makes strict connections refuse (``CANNOT_VERIFY``), never go unpinned.
+
+_NEO4J_PINNED_SCHEMES = {"neo4j+s", "bolt+s", "neo4j+ssc", "bolt+ssc"}
+_NEO4J_VERIFIED_SCHEMES = {"neo4j+s", "bolt+s"}
+# Options that would replace the resolver or the TLS settings the scheme picks.
+_NEO4J_RESERVED_OPTIONS = {"resolver", "ssl_context", "trusted_certificates", "encrypted"}
+# The self-test name: reserved (RFC 2606), so it never resolves if the driver
+# ever looked up the name instead of the resolver's answer.
+_NEO4J_PROBE = ("pin-check.invalid", 7687, "192.0.2.1")
+
+
+def _checked_neo4j_resolver(resolved_cls):
+    def resolve(address):
+        host, port = address.host, address.port
+        out = []
+        for ip in resolve_checked(str(host or ""), int(port or 0), strict=True):
+            parts = (ip, port, 0, 0) if ":" in ip else (ip, port)
+            out.append(resolved_cls(parts, host_name=host))
+        return out
+    return resolve
+
+
+def _neo4j_internals():
+    """``ResolvedAddress``, after checking that the installed driver dials
+    what the resolver answers and keeps the original host name for TLS.
+    Opens no socket and makes no DNS query (``getaddrinfo`` of an IP literal).
+    Raises ``UnsafeURLError(CANNOT_VERIFY)`` otherwise."""
+    import inspect
+
+    from neo4j._addressing import Address, ResolvedAddress
+    from neo4j._sync.io import Bolt
+
+    def code(obj, name):
+        f = inspect.getattr_static(obj, name)
+        return getattr(f, "__func__", f).__code__
+
+    open_code = code(Bolt, "open")
+    bolt_socket = getattr(Bolt, "open").__globals__["BoltSocket"]
+    connect = getattr(bolt_socket, "connect")
+    secure = code(bolt_socket, "_connect_secure")
+    if ("resolver" not in open_code.co_names
+            or not {"resolve_address", "_connect_secure"} <= set(code(bolt_socket, "connect").co_names)
+            or not {"_host_name", "wrap_socket"} <= set(secure.co_names)):
+        raise UnsafeURLError(CANNOT_VERIFY)
+
+    # The driver's own resolution chain, with a resolver answering one address.
+    name, port, ip = _NEO4J_PROBE
+    asked = []
+
+    def probe(address):
+        asked.append(tuple(address))
+        return [ResolvedAddress((ip, port), host_name=name)]
+
+    util = connect.__globals__["NetworkUtil"]
+    got = list(util.resolve_address(Address((name, port)), resolver=probe))
+    # What the system answers for the literal itself (no DNS for a literal).
+    literal = {i[4][0] for i in socket.getaddrinfo(ip, port, 0, socket.SOCK_STREAM)}
+    if (asked != [(name, port)] or not got
+            or any(not isinstance(a, ResolvedAddress) or a._host_name != name
+                   or a[0] not in literal or a[1] != port for a in got)):
+        raise UnsafeURLError(CANNOT_VERIFY)
+    return ResolvedAddress
+
+
+def _require_neo4j_pinned(driver, resolver, verified: bool) -> None:
+    """Refuse unless the driver will call ``resolver`` for every connection and
+    its TLS settings are the scheme's own (verifying ones for ``+s``)."""
+    cfg = driver._pool.pool_config
+    if cfg.resolver is not resolver or cfg.ssl_context is not None or not cfg.encrypted:
+        raise UnsafeURLError(CANNOT_VERIFY)
+    ctx = cfg.get_ssl_context()
+    if not isinstance(ctx, ssl.SSLContext):
+        raise UnsafeURLError(CANNOT_VERIFY)
+    if verified and (ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.check_hostname):
+        raise UnsafeURLError(CANNOT_VERIFY)
+
+
+def neo4j_driver_pinned(uri: str, auth: tuple[str, str], **kwargs):
+    """A Neo4j driver whose connections go only to checked addresses.
+
+    Each new connection looks its host up once (``resolve_checked``, strict),
+    and is made only to an address in that answer, in order. For ``neo4j+s`` /
+    ``bolt+s`` the certificate is verified against the original host name (the
+    driver's system-CA context with ``check_hostname``); ``+ssc`` keeps the
+    driver's self-signed behaviour (encrypted, not verified) but is pinned the
+    same way. Only those four schemes are accepted.
+
+    Raises ``UnsafeURLError(CANNOT_VERIFY)`` if the installed driver cannot be
+    pinned this way; no connection is then made."""
+    scheme = urlsplit(uri or "").scheme.lower()
+    if scheme not in _NEO4J_PINNED_SCHEMES:
+        raise UnsafeURLError(f"URL scheme '{scheme}' is not allowed for your session")
+    if _NEO4J_RESERVED_OPTIONS & set(kwargs):
+        raise UnsafeURLError(CANNOT_VERIFY)
+    try:
+        resolver = _checked_neo4j_resolver(_neo4j_internals())
+        from neo4j import GraphDatabase
+    except UnsafeURLError:
+        raise
+    except Exception as e:      # an internal moved: refuse, do not go unpinned
+        raise UnsafeURLError(CANNOT_VERIFY) from e
+    driver = GraphDatabase.driver(uri, auth=auth, resolver=resolver, **kwargs)
+    try:
+        _require_neo4j_pinned(driver, resolver, scheme in _NEO4J_VERIFIED_SCHEMES)
+    except Exception as e:
+        driver.close()
+        if isinstance(e, UnsafeURLError):
+            raise
+        raise UnsafeURLError(CANNOT_VERIFY) from e
+    return driver
