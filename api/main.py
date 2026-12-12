@@ -43,7 +43,7 @@ from eltool.review import review_payload
 from eltool.hosting import auth_enabled, check_neo4j_uri, check_outbound_url, cors_origins, hosted_mode
 from eltool import decisions, invites, selfservice, userdb
 from eltool.auth import (annotator_access, auth_gate, creator_access, csrf_gate, current_user,
-                         require_admin, session_access)
+                         require_admin, session_access, session_owner_access)
 from api import auth_routes, review_routes
 from eltool.context_upload import ContextUploadError, extract_context_zip
 from eltool.graph_client import GraphError, Neo4jGraphClient, load_neo4j_settings
@@ -293,15 +293,121 @@ def _may_create(request: Request) -> userdb.User | None:
     return require_admin(request)
 
 
-@app.post("/api/sessions/parse-file", dependencies=[Depends(_may_create)])
-async def parse_file(file: UploadFile = File(...)):
-    """Upload a CSV/TSV, return columns + preview. File stored in /tmp."""
-    content = await file.read()
+# A pending upload (written by parse-file, used by create) is named
+# ``u<uploader id>-<32 hex>_<file name>``. The server writes the prefix and the
+# random part; the client's file name (cut to a bare name by _safe_filename)
+# only ever follows them, so it cannot make a file look like someone else's.
+_PENDING_RE = re.compile(r"u(\d+)-[0-9a-f]{32}_")
+PENDING_MAX_PER_USER = 3
+PENDING_MAX_AGE_SECONDS = 3600
+_UPLOAD_CHUNK = 1024 * 1024
+
+
+def _pending_owner(path: Path) -> int | None:
+    m = _PENDING_RE.match(path.name)
+    return int(m.group(1)) if m else None
+
+
+def _pending_files() -> list[Path]:
+    try:
+        return [p for p in _TMP.iterdir() if _pending_owner(p) is not None and p.is_file()]
+    except OSError:
+        return []
+
+
+def _drop(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Could not remove the pending upload %s", path.name)
+
+
+def _sweep_pending(user: userdb.User, trim: bool = False) -> None:
+    """Remove non-admins' pending uploads older than an hour and, with ``trim``,
+    all but ``user``'s newest PENDING_MAX_PER_USER. Admins' files are left alone,
+    as before."""
+    now = datetime.now(timezone.utc).timestamp()
+    roles: dict[int, str | None] = {}
+    mine: list[tuple[float, Path]] = []
+    for p in _pending_files():
+        owner = _pending_owner(p)
+        if owner not in roles:
+            u = userdb.get_user(owner)
+            roles[owner] = u.role if u else None
+        if roles[owner] == "admin":
+            continue
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        if now - mtime > PENDING_MAX_AGE_SECONDS:
+            _drop(p)
+        elif owner == user.id:
+            mine.append((mtime, p))
+    if trim:
+        newest_first = sorted(mine, key=lambda t: (t[0], t[1].name), reverse=True)
+        for _, p in newest_first[PENDING_MAX_PER_USER:]:
+            _drop(p)
+
+
+async def _save_capped(file: UploadFile, dest: Path, limit: int) -> bool:
+    """Copy ``file`` to ``dest`` in chunks, never reading past ``limit`` plus one
+    byte. False when it is bigger than ``limit``."""
+    size = 0
+    with open(dest, "wb") as out:
+        while True:
+            chunk = await file.read(min(_UPLOAD_CHUNK, limit + 1 - size))
+            if not chunk:
+                return True
+            size += len(chunk)
+            if size > limit:
+                return False
+            out.write(chunk)
+
+
+def _read_capped_table(path: Path, max_rows: int) -> tuple[pd.DataFrame, str]:
+    """Load a non-admin's upload: 400 if unreadable or without a data row, 413
+    if it has more than ``max_rows`` rows."""
+    try:
+        df, delimiter = load_input(path, detect_delimiter(path))
+    except Exception:
+        raise HTTPException(400, "That file could not be read as a CSV or TSV.") from None
+    if len(df.columns) == 0 or len(df) == 0:
+        raise HTTPException(400, "That file has no data rows.")
+    if len(df) > max_rows:
+        raise HTTPException(413, f"That file has more than {max_rows} rows. "
+                                 "Split it or remove rows you don't need.")
+    return df, delimiter
+
+
+@app.post("/api/sessions/parse-file")
+async def parse_file(file: UploadFile = File(...), user=Depends(_may_create)):
+    """Upload a CSV/TSV, return columns + preview. File stored in /tmp.
+
+    A non-admin's upload is capped (size, rows), bound to them and tidied up
+    (see ``_sweep_pending``); an admin's is as it always was."""
     filename = _safe_filename(file.filename or "") or "upload.csv"
-    tmp_path = _TMP / f"{uuid.uuid4().hex}_{filename}"
-    tmp_path.write_bytes(content)
-    delimiter = detect_delimiter(tmp_path)
-    df, delimiter = load_input(tmp_path, delimiter)
+    stem = f"u{user.id}-" if user is not None else ""
+    tmp_path = _TMP / f"{stem}{uuid.uuid4().hex}_{filename}"
+    if user is None or user.role == "admin":
+        content = await file.read()
+        tmp_path.write_bytes(content)
+        delimiter = detect_delimiter(tmp_path)
+        df, delimiter = load_input(tmp_path, delimiter)
+    else:
+        cfg = selfservice.settings()
+        done = False
+        try:
+            await run_in_threadpool(_sweep_pending, user)
+            if not await _save_capped(file, tmp_path, cfg.max_upload_mb * 1024 * 1024):
+                raise HTTPException(413, f"That file is over {cfg.max_upload_mb} MB. "
+                                         "Split it or remove columns you don't need.")
+            df, delimiter = await run_in_threadpool(_read_capped_table, tmp_path, cfg.max_rows)
+            await run_in_threadpool(_sweep_pending, user, True)
+            done = True
+        finally:
+            if not done:
+                _drop(tmp_path)
     return {
         "filename": filename,
         "delimiter": delimiter,
@@ -310,7 +416,6 @@ async def parse_file(file: UploadFile = File(...)):
         "total_rows": len(df),
         "tmp_path": str(tmp_path),
     }
-
 
 
 class CreateSessionRequest(BaseModel):
@@ -348,12 +453,16 @@ class CreateSessionRequest(BaseModel):
     review_spotcheck_rate: float = 0.1
 
 
-def _upload_source(req: CreateSessionRequest) -> tuple[Path, str]:
-    """(the uploaded file, the safe original file name), or 400."""
+def _upload_source(req: CreateSessionRequest,
+                   uploader: userdb.User | None = None) -> tuple[Path, str]:
+    """(the uploaded file, the safe original file name), or 400. With
+    ``uploader`` the file must be one that user's parse-file wrote."""
     # tmp_path must be a file parse-file wrote: a direct child of the upload dir.
     try:
         src = Path(req.tmp_path).resolve()
         is_upload = src.parent == _TMP.resolve() and src.is_file()
+        if is_upload and uploader is not None:
+            is_upload = _pending_owner(src) == uploader.id
     except (OSError, ValueError, RuntimeError):
         is_upload = False
     if not is_upload:
@@ -482,7 +591,7 @@ def _create_self_service(req: CreateSessionRequest, user: userdb.User) -> dict:
         body = selfservice.clamp_for_self_service(req.model_dump(), owner_name=user.name)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    src, filename = _upload_source(req)
+    src, filename = _upload_source(req, user)
     shown = selfservice.display_name(name)
     taken = HTTPException(409, f"You already have a session named '{shown}'.")
     if userdb.owner_of(name) is not None or session_dir(name).exists():
@@ -567,10 +676,16 @@ def update_session(name: str, body: dict = Body(...), admin=Depends(require_admi
     return {"ok": True}
 
 
-@app.post("/api/sessions/{name}/context", dependencies=[Depends(require_admin)])
-async def upload_context(name: str, file: UploadFile = File(...)):
-    """Upload a .zip of <doc_id>.txt files as this session's context folder."""
+@app.post("/api/sessions/{name}/context")
+async def upload_context(name: str, file: UploadFile = File(...),
+                         user=Depends(session_owner_access)):
+    """Upload a .zip of <doc_id>.txt files as this session's context folder.
+    An admin may send up to 50 MB; a self-service owner up to their limit."""
     cfg = _load_cfg(name)
+    limit, shown = MAX_CONTEXT_UPLOAD, "50"
+    if user is not None and user.role != "admin":
+        mb = selfservice.settings().max_context_mb
+        limit, shown = mb * 1024 * 1024, str(mb)
     tmp = _TMP / f"{uuid.uuid4().hex}_ctx.zip"
     try:
         size = 0
@@ -580,8 +695,8 @@ async def upload_context(name: str, file: UploadFile = File(...)):
                 if not chunk:
                     break
                 size += len(chunk)
-                if size > MAX_CONTEXT_UPLOAD:
-                    raise HTTPException(413, "Context zip is larger than 50 MB.")
+                if size > limit:
+                    raise HTTPException(413, f"Context zip is larger than {shown} MB.")
                 out.write(chunk)
         dest = session_dir(name) / "context"
 

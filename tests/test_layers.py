@@ -149,7 +149,9 @@ ADMIN_ROUTES = [
 @pytest.mark.parametrize("method,path,kwargs", ADMIN_ROUTES)
 def test_annotator_cannot_create_or_edit_sessions(world, as_user, method, path, kwargs):
     r = getattr(as_user(world["alice"]), method)(path, **kwargs)
-    assert r.status_code == 403
+    # The context upload is for the session's owner (or an admin): anyone else
+    # gets the 404 that hides whether the session exists.
+    assert r.status_code == (404 if path.endswith("/context") else 403)
     assert (world["root"] / "s1" / "session.json").exists()
 
 
