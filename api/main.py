@@ -438,6 +438,36 @@ def create_session(req: CreateSessionRequest, admin=Depends(_may_create)):
     return {"session_name": req.session_name}
 
 
+def _undo_self_service_create(name: str, owner_id: int, src: Path, dest: Path,
+                              sess_path: Path, *, moved: bool, made_dir: bool,
+                              was_member: bool) -> None:
+    """Undo a failed self-service create: the owner row and membership (one
+    transaction, first, so the slot is never stranded), the moved upload (back
+    where parse-file left it, so it can be used again) and the folder. Each step
+    is independent: a failure is logged (the step and the error type only, never
+    the body) and the rest still run. Never raises, so the request reports the
+    original error."""
+    try:
+        userdb.release_session_slot(name, owner_id, keep_membership=was_member)
+    except Exception as e:
+        logger.error("Could not release the slot of failed session %s (%s); "
+                     "its owner row may remain", name, type(e).__name__)
+    if moved:
+        try:
+            shutil.move(str(dest), str(src))
+        except Exception as e:
+            logger.warning("Could not return the upload of failed session %s (%s)",
+                           name, type(e).__name__)
+    if made_dir:
+        try:
+            shutil.rmtree(sess_path)
+        except Exception as e:
+            logger.warning("Could not remove the folder of failed session %s (%s)",
+                           name, type(e).__name__)
+        if sess_path.exists():
+            logger.warning("The folder of failed session %s was left behind", name)
+
+
 def _create_self_service(req: CreateSessionRequest, user: userdb.User) -> dict:
     """A non-admin's own session (HELIX_OPEN_SIGNUP on; ``_may_create`` checked it).
 
@@ -490,18 +520,8 @@ def _create_self_service(req: CreateSessionRequest, user: userdb.User) -> dict:
         with _WRITE_LOCK:
             init_output(_out(name, user), df, [k.name for k in kbs], cfg.annotator)
     except BaseException as e:
-        # Undo the claim: the folder, the moved upload (back where parse-file
-        # left it, so it can be used again), the membership and the owner row.
-        if moved:
-            try:
-                shutil.move(str(dest), str(src))
-            except OSError:
-                logger.warning("Could not return the upload of failed session %s", name)
-        if made_dir:
-            shutil.rmtree(sess_path, ignore_errors=True)
-        if not was_member:
-            userdb.remove_member(name, user.id)
-        userdb.delete_owner(name)
+        _undo_self_service_create(name, user.id, src, dest, sess_path,
+                                  moved=moved, made_dir=made_dir, was_member=was_member)
         if isinstance(e, HTTPException) or not isinstance(e, Exception):
             raise
         # Never echo str(e): it may hold the body (secrets).

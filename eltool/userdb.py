@@ -384,6 +384,24 @@ def claim_session_slot(session_name: str, owner_id: int, max_sessions: int | Non
         conn.close()
 
 
+def release_session_slot(session_name: str, owner_id: int, keep_membership: bool) -> None:
+    """Undo ``claim_session_slot`` in one transaction: delete the owner row (only
+    if ``owner_id`` holds it) and, unless ``keep_membership``, the owner's
+    membership. Either both go or neither does, so a slot is never left taken
+    by a session that was not created."""
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            conn.execute("DELETE FROM session_owners WHERE session_name = ? AND owner_id = ?",
+                         (session_name, owner_id))
+            if not keep_membership:
+                conn.execute("DELETE FROM memberships WHERE session_name = ? AND user_id = ?",
+                             (session_name, owner_id))
+    finally:
+        conn.close()
+
+
 def count_active_admins() -> int:
     conn = connect()
     try:

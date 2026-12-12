@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import socket
+import sqlite3
 import threading
 from pathlib import Path
 
@@ -273,6 +274,83 @@ def test_failed_sessionconfig_validation_is_forced(owner, login_as, monkeypatch)
     assert r.status_code == 400
     assert userdb.count_owned(owner.id) == 0
     assert not session_dir(f"u{owner.id}-forced").exists()
+
+
+def _late_failure(monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("disk full")
+    monkeypatch.setattr(main, "init_output", boom)
+
+
+def _raise(kind):
+    def f(*a, **k):
+        raise kind("database is locked")
+    return f
+
+
+def test_a_failing_remove_member_cannot_strand_the_slot(owner, login_as, monkeypatch):
+    c = _client(login_as, owner)
+    up = _upload(c)
+    _late_failure(monkeypatch)
+    monkeypatch.setattr(userdb, "remove_member", _raise(sqlite3.OperationalError))
+    monkeypatch.setattr(userdb, "delete_owner", _raise(sqlite3.OperationalError))
+    r = c.post("/api/sessions", json=_body(up, "locked"))
+    assert r.status_code == 400
+    assert r.json()["detail"] == "Could not create the session (RuntimeError)"
+    name = f"u{owner.id}-locked"
+    assert userdb.count_owned(owner.id) == 0
+    assert userdb.owner_of(name) is None and not userdb.is_member(name, owner.id)
+    assert not session_dir(name).exists()
+
+
+def test_a_failing_rmtree_still_releases_the_slot(owner, login_as, monkeypatch, caplog):
+    c = _client(login_as, owner)
+    up = _upload(c)
+    _late_failure(monkeypatch)
+    monkeypatch.setattr(main.shutil, "rmtree", _raise(OSError))
+    with caplog.at_level(logging.WARNING):
+        r = c.post("/api/sessions", json=_body(up, "stuck", llm_api_key="sk-SECRET"))
+    assert r.status_code == 400
+    assert r.json()["detail"] == "Could not create the session (RuntimeError)"
+    name = f"u{owner.id}-stuck"
+    assert userdb.count_owned(owner.id) == 0 and userdb.owner_of(name) is None
+    assert Path(up["tmp_path"]).is_file()            # the upload went back first
+    assert "left behind" in caplog.text and "sk-SECRET" not in caplog.text
+
+
+def test_a_failing_move_back_still_removes_the_rest(owner, login_as, monkeypatch, caplog):
+    c = _client(login_as, owner)
+    up = _upload(c)
+    _late_failure(monkeypatch)
+    real_move = main.shutil.move
+    calls = []
+
+    def move(a, b):
+        calls.append(a)
+        if len(calls) > 1:                           # the move back
+            raise OSError("cross-device")
+        return real_move(a, b)
+
+    monkeypatch.setattr(main.shutil, "move", move)
+    with caplog.at_level(logging.WARNING):
+        r = c.post("/api/sessions", json=_body(up, "nomove"))
+    assert r.status_code == 400
+    name = f"u{owner.id}-nomove"
+    assert userdb.count_owned(owner.id) == 0
+    assert not session_dir(name).exists()
+    assert "Could not return the upload" in caplog.text
+
+
+def test_a_failing_release_reports_the_original_error(owner, login_as, monkeypatch, caplog):
+    c = _client(login_as, owner)
+    up = _upload(c)
+    # SessionConfig fails after the claim with a 400 of its own
+    monkeypatch.setattr(userdb, "release_session_slot", _raise(sqlite3.OperationalError))
+    with caplog.at_level(logging.ERROR):
+        r = c.post("/api/sessions", json=_body(up, "rel", info_columns=["entity_text"]))
+    assert r.status_code == 400 and "info column" in r.json()["detail"]
+    assert "Could not release the slot" in caplog.text
+    assert not session_dir(f"u{owner.id}-rel").exists()
 
 
 # ── strict save-time checks ──────────────────────────────────────────────────

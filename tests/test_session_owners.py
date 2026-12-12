@@ -125,3 +125,18 @@ def test_claim_session_slot_refuses_a_taken_name(sessions_dir):
     assert userdb.claim_session_slot("same", b.id, 3) is False
     assert userdb.owner_of("same") == a.id
     assert userdb.is_member("same", b.id) is False
+
+
+def test_release_session_slot_undoes_a_claim(sessions_dir):
+    u = userdb.create_user("rel@example.org", "Rel", "annotator")
+    other = userdb.create_user("other@example.org", "Other", "annotator")
+    assert userdb.claim_session_slot("s-1", u.id, 3) is True
+    userdb.release_session_slot("s-1", other.id, keep_membership=False)   # not theirs
+    assert userdb.owner_of("s-1") == u.id
+    userdb.release_session_slot("s-1", u.id, keep_membership=False)
+    assert userdb.owner_of("s-1") is None and not userdb.is_member("s-1", u.id)
+    assert userdb.count_owned(u.id) == 0
+    userdb.add_member("s-2", u.id)
+    assert userdb.claim_session_slot("s-2", u.id, 3) is True
+    userdb.release_session_slot("s-2", u.id, keep_membership=True)
+    assert userdb.owner_of("s-2") is None and userdb.is_member("s-2", u.id)
