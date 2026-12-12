@@ -41,7 +41,7 @@ from eltool import feedback as fb
 from eltool.provenance import classify_method
 from eltool.review import review_payload
 from eltool.hosting import auth_enabled, check_neo4j_uri, check_outbound_url, cors_origins, hosted_mode
-from eltool import decisions, invites, userdb
+from eltool import decisions, invites, selfservice, userdb
 from eltool.auth import (annotator_access, auth_gate, csrf_gate, current_user, require_admin,
                          session_access)
 from api import auth_routes, review_routes
@@ -125,8 +125,12 @@ def _firebase_web_config() -> dict | None:
 
 @app.get("/api/info")
 def get_info():
+    cfg = selfservice.settings()
     return {"hosted": hosted_mode(), "auth": auth_enabled(), "firebase": _firebase_web_config(),
-            "notice": os.environ.get("HELIX_NOTICE", "").strip() or None}
+            "notice": os.environ.get("HELIX_NOTICE", "").strip() or None,
+            "open_signup": cfg.open_signup,
+            "limits": {"max_sessions": cfg.max_sessions, "max_upload_mb": cfg.max_upload_mb,
+                       "max_rows": cfg.max_rows, "max_context_mb": cfg.max_context_mb}}
 
 
 def _require_session_name(name: str) -> str:
