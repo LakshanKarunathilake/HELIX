@@ -131,6 +131,8 @@ ALLOWED_FIELDS = (
     # data
     "delimiter", "label_column", "info_columns", "doc_id_col", "span_col",
     "entity_type_col",
+    # gold preview: the owner's own file, shown only to them (and admins)
+    "debug_show_gold", "gold_col",
     # behaviour
     "auto_select_secs", "score_tie_threshold", "enable_auto_select",
     # graph
@@ -157,7 +159,6 @@ FORCED_VALUES = {
     "study_condition": "",
     "review_mode": False,
     "collect_feedback": False,
-    "debug_show_gold": False,
     "llm_cache_only": False,
     "context_folder": None,
 }
@@ -195,6 +196,7 @@ def clamp_for_self_service(body: dict, *, owner_name: str) -> dict:
 
 ADD_KEY = "Add your API key to turn on re-ranking"
 ADD_BASE_URL = "Add the Base URL of your OpenAI-compatible server"
+ADD_GOLD_COL = "gold_col: Choose the column that holds the gold answers"
 
 
 def check_self_service_config(cfg: "SessionConfig") -> None:
@@ -222,3 +224,7 @@ def check_self_service_config(cfg: "SessionConfig") -> None:
         raise ValueError(ADD_KEY)
     if cfg.enable_llm_rerank and cfg.llm_provider == "openai" and not cfg.llm_base_url:
         raise ValueError(ADD_BASE_URL)
+    # No fallback to the server's study gold file for a self-service session: with
+    # one, anyone could read the study's answers by naming rows after its mention ids.
+    if cfg.debug_show_gold and not cfg.gold_col:
+        raise ValueError(ADD_GOLD_COL)

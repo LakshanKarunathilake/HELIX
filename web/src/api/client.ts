@@ -169,6 +169,7 @@ export const createSession = (body: {
   graph?: GraphConnection | null
   collect_feedback?: boolean
   debug_show_gold?: boolean
+  gold_col?: string | null
 }) =>
   req<{ session_name: string }>('/sessions', {
     method: 'POST',
@@ -426,6 +427,8 @@ export interface OwnSessionUpdate {
   label_column: string
   info_columns: string[]
   doc_id_col: string | null
+  debug_show_gold: boolean
+  gold_col: string | null
   kbs: KBConfig[]
   enable_llm_rerank: boolean
   llm_provider: string

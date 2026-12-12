@@ -135,6 +135,8 @@ export function Annotate() {
 
   // Mode C auto row (reached via Jump to): the AI's answer stands and the
   // server refuses saves, so it is shown read-only and Next/Prev never save it.
+  // Debug: the gold concept ids of the row being shown (empty unless the session shows gold).
+  const goldIds = rowData?.idx === rowIdx && rowData.debug_gold ? parseIds(rowData.debug_gold) : []
   const aiLocked = reviewSession && rowData?.idx === rowIdx && !!rowData.ai_accepted
   const aiLockedRef = useRef(false)
   aiLockedRef.current = aiLocked
@@ -522,8 +524,10 @@ export function Annotate() {
             <AlertCircle className="w-5 h-5 flex-shrink-0" />
             <div className="text-sm leading-tight">
               <span className="font-bold uppercase tracking-wide">Debug mode — gold answer visible.</span>{' '}
-              Rows saved now are marked contaminated and will NOT count toward the study.
-              Set <code className="font-mono bg-red-800 rounded px-1">debug_show_gold: false</code> before annotating for real.
+              {cfg.study_condition
+                ? 'Rows saved now are marked contaminated and will NOT count toward the study. '
+                : "Don't use annotations saved now as unbiased results. "}
+              Turn off “Show the gold answer” in the session settings before annotating for real.
             </div>
           </div>
         </div>
@@ -653,6 +657,10 @@ export function Annotate() {
                     // failure; gold in the shown list is a ranking failure.
                     const denseIds = (cfg?.kbs ?? []).flatMap(k =>
                       (candidates[k.name]?.dense ?? []).map(c => c.id))
+                    // Is what is selected for this row the gold answer?
+                    const chosen = parseIds(selections[cfg?.kbs?.[0]?.name ?? ''])
+                    const verdict = !goldIds.length || !chosen.length ? null
+                      : chosen.length === goldIds.length && goldIds.every(g => chosen.includes(g))
                     return (
                       <div className="mt-3 border-2 border-red-500 bg-red-50 rounded-lg px-3 py-2 space-y-2">
                         <div>
@@ -662,6 +670,11 @@ export function Annotate() {
                           <code className="text-sm font-mono font-bold text-red-700 break-all">
                             {rowData.debug_gold || '(no gold)'}
                           </code>
+                          {verdict != null && (
+                            <p className={`text-[11px] font-semibold mt-0.5 ${verdict ? 'text-emerald-700' : 'text-amber-800'}`}>
+                              {verdict ? 'your selection matches the gold ✓' : 'your selection differs from the gold ✗'}
+                            </p>
+                          )}
                         </div>
 
                         {(rowData.debug_gold_info ?? []).map(g => {
@@ -705,17 +718,24 @@ export function Annotate() {
                                   </span>
                                 </p>
                               ) : (
-                                <p className="text-[11px] text-red-500">
-                                  lookup failed: {g.error}
-                                </p>
+                                <>
+                                  <p className="text-[11px] text-red-500">
+                                    <code className="font-mono">{g.id}</code> · lookup failed: {g.error}
+                                  </p>
+                                  <p className="text-[11px] font-semibold text-red-700">
+                                    {rank >= 0 ? `retrieved at rank ${rank + 1}` : 'not in the retrieved list'}
+                                  </p>
+                                </>
                               )}
                             </div>
                           )
                         })}
 
-                        <p className="text-[10px] text-red-500">
-                          this row will be excluded from study results
-                        </p>
+                        {cfg?.study_condition && (
+                          <p className="text-[10px] text-red-500">
+                            this row will be excluded from study results
+                          </p>
+                        )}
                       </div>
                     )
                   })()}
@@ -951,6 +971,7 @@ export function Annotate() {
                             onSelect={id => select(kb.name, id)}
                             onPanelOpen={markPanel}
                             aiPick={!!aiPickId && c.id === aiPickId}
+                            gold={goldIds.includes(c.id)}
                           />
                         ))}
                       </div>
