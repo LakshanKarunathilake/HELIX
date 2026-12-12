@@ -50,15 +50,21 @@ def _assert_consistent(env, owner) -> None:
 class _Create:
     """A create running in a thread, held inside check_self_service_config."""
 
-    def __init__(self, monkeypatch, client, body):
+    def __init__(self, monkeypatch, client, body, *, fail=False):
         self.reached = threading.Event()
         self.go = threading.Event()
         self.response = None
         real = selfservice.check_self_service_config
+        first = []
 
         def held(cfg):
+            if first:       # only the create under test is held; later ones run
+                return real(cfg)
+            first.append(cfg.session_name)
             self.reached.set()
             assert self.go.wait(WAIT), "the test never released the create"
+            if fail:
+                raise ValueError("a host did not resolve")
             return real(cfg)
 
         monkeypatch.setattr(selfservice, "check_self_service_config", held)
@@ -207,9 +213,106 @@ def test_a_failing_mkdir_after_the_claim_releases_the_slot(owner, login_as, env,
     assert c.post("/api/sessions", json=_body(up, "nodir")).status_code == 200
 
 
-def test_the_write_section_does_not_retake_the_lock(owner, login_as, env, monkeypatch):
-    """_WRITE_LOCK is not reentrant: the success path must finish, not hang."""
-    c = _client(login_as, owner)
-    r = c.post("/api/sessions", json=_body(_upload(c), "fine"))
+def _snapshot(name):
+    d = session_dir(name)
+    return {"config": (d / "session.json").read_bytes(), "files": sorted(
+        p.name for p in d.iterdir())}
+
+
+def _recreate(c, name_typed, up_name="B"):
+    r = c.post("/api/sessions", json=_body(_upload(c), name_typed))
     assert r.status_code == 200, r.text
-    assert not main._WRITE_LOCK.locked()
+
+
+def test_a_late_failure_does_not_undo_a_recreated_session(owner, login_as, env, monkeypatch):
+    c = _client(login_as, owner)
+    name = f"u{owner.id}-re"
+    a = _Create(monkeypatch, _second_client(c), _body(_upload(c), "re"), fail=True)
+    assert c.delete(f"/api/sessions/{name}").status_code == 200
+    _recreate(c, "re")                      # B: same name, owned, complete
+    before = _snapshot(name)
+    resp = a.finish()
+    assert resp.status_code == 400, resp.text
+    assert "did not resolve" in resp.json()["detail"]
+    assert userdb.owner_of(name) == owner.id
+    assert userdb.is_member(name, owner.id)
+    assert _snapshot(name) == before        # B's folder, config and files untouched
+    _assert_consistent(env, owner)
+    assert c.get(f"/api/sessions/{name}").status_code == 200
+
+
+def test_a_late_failure_does_not_touch_an_admin_session_of_that_name(
+        owner, admin, login_as, env, monkeypatch):
+    c = _client(login_as, owner)
+    ca = _client(login_as, admin)
+    name = f"u{owner.id}-adm"
+    a = _Create(monkeypatch, _second_client(c), _body(_upload(c), "adm"), fail=True)
+    assert c.delete(f"/api/sessions/{name}").status_code == 200
+    r = ca.post("/api/sessions", json=_body(_upload(ca), name))
+    assert r.status_code == 200, r.text
+    assert userdb.owner_of(name) is None    # an admin session has no owner row
+    before = _snapshot(name)
+    resp = a.finish()
+    assert resp.status_code == 400, resp.text
+    assert _snapshot(name) == before
+    assert userdb.owner_of(name) is None
+    assert userdb.count_owned(owner.id) == 0
+
+
+def test_a_passing_check_does_not_write_into_a_recreated_session(
+        owner, login_as, env, monkeypatch):
+    c = _client(login_as, owner)
+    name = f"u{owner.id}-tw"
+    up = _upload(c)
+    a = _Create(monkeypatch, _second_client(c), _body(up, "tw"))
+    assert c.delete(f"/api/sessions/{name}").status_code == 200
+    _recreate(c, "tw")
+    before = _snapshot(name)
+    resp = a.finish()
+    assert resp.status_code == 409 and resp.json()["detail"] == DELETED
+    assert _snapshot(name) == before
+    assert Path(up["tmp_path"]).is_file()   # A's upload is left for a retry
+    assert userdb.owner_of(name) == owner.id
+    _assert_consistent(env, owner)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_owner_row_with_the_folder_gone_is_released_by_the_create(
+        owner, login_as, env, monkeypatch, fail):
+    import shutil
+    c = _client(login_as, owner)
+    name = f"u{owner.id}-gone2"
+    up = _upload(c)
+    a = _Create(monkeypatch, _second_client(c), _body(up, "gone2"), fail=fail)
+    shutil.rmtree(session_dir(name))        # the row stays: the folder was lost
+    resp = a.finish()
+    assert resp.status_code == (400 if fail else 409), resp.text
+    assert userdb.owner_of(name) is None and userdb.count_owned(owner.id) == 0
+    assert not userdb.is_member(name, owner.id)
+    assert Path(up["tmp_path"]).is_file()
+    _assert_consistent(env, owner)
+
+
+def test_the_marker_is_gone_after_a_successful_create(owner, login_as, env):
+    c = _client(login_as, owner)
+    assert c.post("/api/sessions", json=_body(_upload(c), "ok")).status_code == 200
+    d = session_dir(f"u{owner.id}-ok")
+    assert (d / "session.json").is_file()
+    assert not (d / main._CREATE_MARKER).exists()
+
+
+def test_a_crashed_creates_leftover_is_cleared_by_the_owners_delete(owner, login_as, env):
+    c = _client(login_as, owner)
+    name = f"u{owner.id}-crash"
+    # the process died after the first locked step: owner row, folder, marker, no config
+    assert userdb.claim_session_slot(name, owner.id, 3)
+    d = session_dir(name)
+    d.mkdir()
+    (d / main._CREATE_MARKER).write_text("deadbeef")
+    # the name is taken, so a new create is refused rather than blocked for ever
+    r = c.post("/api/sessions", json=_body(_upload(c), "crash"))
+    assert r.status_code == 409, r.text
+    assert c.delete(f"/api/sessions/{name}").status_code == 200
+    assert not d.exists() and userdb.owner_of(name) is None
+    _assert_consistent(env, owner)
+    assert c.post("/api/sessions", json=_body(_upload(c), "crash")).status_code == 200
