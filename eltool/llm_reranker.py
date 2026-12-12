@@ -137,7 +137,9 @@ class LLMReranker:
         temperature: float | None = None,
         cache_only: bool = False,
         max_retries: int = 0,     # a request being served must not retry; scripts may
+        allow_server_key: bool = True,   # False for self-service sessions: own key only
     ):
+        self.allow_server_key = allow_server_key
         self.provider = (provider or "anthropic").lower()
         self.model = model or DEFAULT_MODEL
         self.top_n = top_n or DEFAULT_TOP_N
@@ -152,6 +154,11 @@ class LLMReranker:
         self._client = None  # lazily created
 
     def _default_key(self) -> str | None:
+        if not self.allow_server_key:
+            # A self-service session never uses the server's keys: not
+            # ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, nor the
+            # HELIX_LLM_ENV_KEY_BASE_URL rule, whatever its base URL.
+            return None
         if self.provider == "openai":
             # The base URL is chosen by whoever configured the session, so the
             # server's key goes only to the one address the operator named.
@@ -174,6 +181,8 @@ class LLMReranker:
         cands = [_candidate_dict(c) for c in candidates][: self.top_n]
         if not cands:
             raise LLMRerankError("No candidates to re-rank.")
+        if not self.allow_server_key:
+            self._check_ready()     # before the cache: re-ranking needs the session's key
 
         ctx = (context or "").strip()
         if len(ctx) > MAX_CONTEXT_CHARS:
@@ -190,20 +199,25 @@ class LLMReranker:
         return RerankResult(**{**value, "cached": cached})
 
     # ── internals ────────────────────────────────────────────────────────────
-    def _client_lazy(self):
-        if self._client is not None:
-            return self._client
+    def _check_ready(self) -> None:
         if self.provider == "openai" and not self.base_url:
             raise LLMRerankError(
                 "Set a Base URL for the OpenAI-compatible provider (a blank one is "
                 "not sent anywhere)."
             )
+        if not self._api_key and not self.allow_server_key:
+            raise LLMRerankError("Add your API key to turn on re-ranking")
         if not self._api_key:
             raise LLMRerankError(
                 f"No API key for provider '{self.provider}' — enter a per-session key. "
                 f"The server's own key is used only with ANTHROPIC_API_KEY, or for the "
                 f"one Base URL in HELIX_LLM_ENV_KEY_BASE_URL."
             )
+
+    def _client_lazy(self):
+        if self._client is not None:
+            return self._client
+        self._check_ready()
         if self.provider == "openai":
             try:
                 from openai import OpenAI

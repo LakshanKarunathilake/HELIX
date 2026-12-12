@@ -104,8 +104,16 @@ def _require_public(host: str) -> None:
             raise UnsafeURLError(f"Host '{host}' resolves to a non-public address")
 
 
-def _check(url: str, schemes: set[str], hosted_schemes: set[str]) -> str:
+def _check(url: str, schemes: set[str], hosted_schemes: set[str], strict: bool = False) -> str:
     scheme, host, port, rebuilt = _parse(url, schemes)
+    if strict:
+        # A self-service session: the operator's allow-list is for the
+        # operator's own sessions, and the rules apply in local mode too.
+        if scheme not in hosted_schemes:
+            raise UnsafeURLError(f"URL scheme '{scheme}' is not allowed for your session; "
+                                 f"use {' or '.join(sorted(hosted_schemes))}")
+        _require_public(host)
+        return rebuilt
     if not hosted_mode():
         return rebuilt
     if f"{host}:{port}" in url_allowlist():
@@ -116,12 +124,17 @@ def _check(url: str, schemes: set[str], hosted_schemes: set[str]) -> str:
     return rebuilt
 
 
-def check_outbound_url(url: str) -> str:
+def check_outbound_url(url: str, *, strict: bool = False) -> str:
     """Validate a KB or model URL (http/https). Returns the URL to send to,
-    rebuilt from the parsed parts; callers must use it instead of ``url``."""
-    return _check(url, _HTTP_SCHEMES, {"https"})
+    rebuilt from the parsed parts; callers must use it instead of ``url``.
+
+    ``strict`` (self-service sessions): public https only, whether or not
+    hosted mode is on, and ``HELIX_URL_ALLOWLIST`` is not consulted."""
+    return _check(url, _HTTP_SCHEMES, {"https"}, strict)
 
 
-def check_neo4j_uri(uri: str) -> str:
-    """Validate a Neo4j connection URI. Returns the URI to connect to."""
-    return _check(uri, _NEO4J_ALL, _NEO4J_ENCRYPTED)
+def check_neo4j_uri(uri: str, *, strict: bool = False) -> str:
+    """Validate a Neo4j connection URI. Returns the URI to connect to.
+
+    ``strict``: encrypted schemes to a public address only, as above."""
+    return _check(uri, _NEO4J_ALL, _NEO4J_ENCRYPTED, strict)

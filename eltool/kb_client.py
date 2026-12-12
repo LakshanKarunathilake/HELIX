@@ -9,6 +9,7 @@ import requests
 
 from .config import KBConfig
 from .hosting import check_outbound_url
+from .outbound import ADMIN, OutboundPolicy
 from .store import MAX_CELL_CHARS
 
 
@@ -70,14 +71,15 @@ def _raise_on_redirect(resp) -> None:
         raise ValueError(f"KB redirected to {loc}; redirects are not followed")
 
 
-def fetch_entity(cfg: KBConfig, entity_id: str, timeout: float = 10.0) -> dict | None:
+def fetch_entity(cfg: KBConfig, entity_id: str, timeout: float = 10.0,
+                 policy: OutboundPolicy = ADMIN) -> dict | None:
     """Look an id up on the KB's /entity route, sending the KB's headers.
 
     Returns None on 404; raises requests.HTTPError on other errors.
     """
     # The base is checked as configured: the id is escaped and cannot move the host.
-    url = entity_url(check_outbound_url(cfg.endpoint_url), entity_id)
-    url = check_outbound_url(url)
+    url = entity_url(check_outbound_url(cfg.endpoint_url, strict=policy.strict), entity_id)
+    url = check_outbound_url(url, strict=policy.strict)
     resp = requests.get(
         url,
         headers=json.loads(cfg.headers or "{}"),
@@ -92,9 +94,10 @@ def fetch_entity(cfg: KBConfig, entity_id: str, timeout: float = 10.0) -> dict |
 
 
 class KBClient:
-    def __init__(self, cfg: KBConfig, timeout: float = 15.0):
+    def __init__(self, cfg: KBConfig, timeout: float = 15.0, policy: OutboundPolicy = ADMIN):
         self.cfg = cfg
         self.timeout = timeout
+        self.policy = policy
 
     def _headers(self) -> dict:
         return json.loads(self.cfg.headers or "{}")
@@ -106,7 +109,7 @@ class KBClient:
         except json.JSONDecodeError as e:
             raise ValueError(f"request_template did not render to valid JSON: {e}") from e
 
-        url = check_outbound_url(self.cfg.endpoint_url)
+        url = check_outbound_url(self.cfg.endpoint_url, strict=self.policy.strict)
         if self.cfg.method == "POST":
             resp = requests.post(
                 url,

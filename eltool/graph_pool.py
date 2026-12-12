@@ -9,25 +9,28 @@ from pydantic import ValidationError
 from eltool.config import GraphConnection, SessionConfig
 from eltool.graph_client import GraphError, Neo4jGraphClient, load_neo4j_settings
 from eltool.hosting import hosted_mode
+from eltool.outbound import ADMIN, OutboundPolicy
 
 
 class GraphClientPool:
-    """LRU pool keyed on the full connection (uri, credentials, schema)."""
+    """LRU pool keyed on the full connection (uri, credentials, schema) and on
+    whether the strict self-service rules apply, so a strict client is never
+    shared with an admin one."""
 
     def __init__(self, max_size: int = 32):
         self.max_size = max_size
         self._clients: OrderedDict[str, Neo4jGraphClient] = OrderedDict()
         self._lock = threading.Lock()
 
-    def get(self, conn: GraphConnection) -> Neo4jGraphClient:
-        key = conn.model_dump_json()
+    def get(self, conn: GraphConnection, policy: OutboundPolicy = ADMIN) -> Neo4jGraphClient:
+        key = f"strict={policy.strict}:{conn.model_dump_json()}"
         evicted: list[Neo4jGraphClient] = []
         with self._lock:
             client = self._clients.get(key)
             if client is not None:
                 self._clients.move_to_end(key)
             else:
-                client = Neo4jGraphClient.from_connection(conn)
+                client = Neo4jGraphClient.from_connection(conn, policy)
                 self._clients[key] = client
                 while len(self._clients) > self.max_size:
                     _, old = self._clients.popitem(last=False)
@@ -60,10 +63,12 @@ def connection_from_settings(settings: dict) -> GraphConnection:
         raise GraphError(f"Invalid Neo4j settings in neo4j.yaml: {e}") from e
 
 
-def resolve_graph_client(cfg: SessionConfig, pool: GraphClientPool) -> Neo4jGraphClient:
-    """session.graph, else (local only) the server neo4j.yaml, else GraphError."""
+def resolve_graph_client(cfg: SessionConfig, pool: GraphClientPool,
+                         policy: OutboundPolicy = ADMIN) -> Neo4jGraphClient:
+    """session.graph, else (local, admin sessions only) the server neo4j.yaml,
+    else GraphError. A self-service session never falls back to the server's graph."""
     if cfg.graph is not None:
-        return pool.get(cfg.graph)
-    if hosted_mode():
+        return pool.get(cfg.graph, policy)
+    if hosted_mode() or policy.strict:
         raise GraphError("This session has no Neo4j connection configured.")
     return pool.get(connection_from_settings(load_neo4j_settings()))

@@ -52,6 +52,7 @@ from eltool.hosting import UnsafeURLError
 from eltool.secrets import fill_graph_secret, fill_kb_secret, mask_session, merge_secrets
 from eltool.kb_client import KBClient, entity_url, fetch_entity
 from eltool.llm_reranker import LLMRerankError, LLMReranker
+from eltool.outbound import ADMIN, OutboundPolicy, policy_for
 from eltool.metrics import metrics
 from eltool.session import (
     input_copy_path, list_sessions, output_csv_path, output_snapshot_path,
@@ -224,10 +225,17 @@ def _check_confined(cfg: SessionConfig, name: str) -> None:
     _check_context_folder(cfg.context_folder, name)
 
 
-def _check_hosted_urls(cfg: SessionConfig) -> None:
-    """Hosted mode: refuse KB, Neo4j and LLM addresses the outbound guard blocks,
-    at save time, so the creator sees why instead of an empty candidate list."""
-    if not hosted_mode():
+def _strict_kw(policy: OutboundPolicy) -> dict:
+    """``{"policy": policy}`` for a self-service session, else nothing: admin
+    sessions call the KB, graph and LLM helpers exactly as before."""
+    return {"policy": policy} if policy.strict else {}
+
+
+def _check_hosted_urls(cfg: SessionConfig, policy: OutboundPolicy = ADMIN) -> None:
+    """Hosted mode, or a self-service session: refuse KB, Neo4j and LLM addresses
+    the outbound guard blocks, at save time, so the creator sees why instead of
+    an empty candidate list."""
+    if not hosted_mode() and not policy.strict:
         return
     checks = [(f"kbs[{i}].endpoint_url", check_outbound_url, kb.endpoint_url)
               for i, kb in enumerate(cfg.kbs)]
@@ -237,7 +245,7 @@ def _check_hosted_urls(cfg: SessionConfig) -> None:
         checks.append(("llm_base_url", check_outbound_url, cfg.llm_base_url))
     for field, check, url in checks:
         try:
-            check(url)
+            check(url, strict=policy.strict)
         except UnsafeURLError as e:
             raise HTTPException(400, f"{field}: {e}")
 
@@ -647,8 +655,10 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
         if debug_gold and cfg.kbs:
             gold_kb = cfg.kbs[0]
 
+            gold_policy = policy_for(name)
+
             def _kb_entity(cid: str):
-                return fetch_entity(gold_kb, cid)
+                return fetch_entity(gold_kb, cid, **_strict_kw(gold_policy))
 
             debug_gold_info = build_gold_report(debug_gold, _kb_entity)
 
@@ -996,7 +1006,7 @@ def lookup_entity(name: str, kb_name: str, entity_id: str, user=Depends(session_
         raise HTTPException(400, "Empty entity id")
 
     try:
-        ent = fetch_entity(kb, eid)
+        ent = fetch_entity(kb, eid, **_strict_kw(policy_for(name)))
     except UnsafeURLError as exc:
         raise HTTPException(400, str(exc))
     except requests.RequestException as exc:
@@ -1035,6 +1045,7 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
                           user=Depends(annotator_access)):
     """Automatically pick and save the best candidate for every unannotated row."""
     cfg = _load_cfg(name)
+    pkw = _strict_kw(policy_for(name))
     df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
     kb_names = [k.name for k in cfg.kbs]
     out_path = _out(name, user)
@@ -1073,14 +1084,14 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
                 try:
                     d_cfg = KBConfig(**{**kb_cfg.model_dump(),
                                         "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/dense")})
-                    dense_cands = KBClient(d_cfg).query(label)
+                    dense_cands = KBClient(d_cfg, **pkw).query(label)
                 except Exception as e:
                     logger.warning("Dense search failed KB '%s' row %d: %s", kb_cfg.name, idx, e)
             if kb_cfg.enable_lexical:
                 try:
                     l_cfg = KBConfig(**{**kb_cfg.model_dump(),
                                         "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/lexical")})
-                    lexical_cands = KBClient(l_cfg).query(label)
+                    lexical_cands = KBClient(l_cfg, **pkw).query(label)
                 except Exception as e:
                     logger.warning("Lexical search failed KB '%s' row %d: %s", kb_cfg.name, idx, e)
 
@@ -1121,19 +1132,22 @@ _RERANKERS: dict[tuple, LLMReranker] = {}
 
 def _get_reranker(model: str, top_n: int, prompt: str | None, api_key: str | None,
                   provider: str = "anthropic", base_url: str | None = None,
-                  cache_only: bool = False) -> LLMReranker:
-    if base_url and hosted_mode():
+                  cache_only: bool = False, policy: OutboundPolicy = ADMIN) -> LLMReranker:
+    if base_url and (hosted_mode() or policy.strict):
         # Same outbound guard as KB URLs; a blocked URL degrades like any
         # other re-rank failure instead of a 500.
         try:
-            check_outbound_url(base_url)      # kept as typed: the key rule compares it
+            check_outbound_url(base_url, strict=policy.strict)  # kept as typed: the key rule compares it
         except UnsafeURLError as e:
             raise LLMRerankError(f"llm_base_url: {e}") from e
-    key = (provider, base_url or "", model, top_n, prompt or "", api_key or "", cache_only)
+    allow_server_key = not policy.strict     # self-service: the session's own key only
+    key = (provider, base_url or "", model, top_n, prompt or "", api_key or "", cache_only,
+           allow_server_key)
     if key not in _RERANKERS:
         _RERANKERS[key] = LLMReranker(
             model=model, top_n=top_n, system_prompt=prompt, api_key=api_key or None,
             provider=provider, base_url=base_url or None, cache_only=cache_only,
+            allow_server_key=allow_server_key,
         )
     return _RERANKERS[key]
 
@@ -1161,6 +1175,7 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
   _require_session_name(name)
   with metrics.timer("candidates", name, kb=req.kb_name, mlen=len(req.label or "")):
     cfg = _load_cfg(name)
+    pkw = _strict_kw(policy_for(name))
     kb_cfg = next((k for k in cfg.kbs if k.name == req.kb_name), None)
     if not kb_cfg:
         raise HTTPException(404, f"KB '{req.kb_name}' not found")
@@ -1177,7 +1192,7 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
         try:
             dense_cfg = KBConfig(**{**kb_cfg.model_dump(), "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/dense")})
             with metrics.timer("retrieval.dense", name, kb=req.kb_name):
-                dense_cands = KBClient(dense_cfg).query(req.label)
+                dense_cands = KBClient(dense_cfg, **pkw).query(req.label)
         except UnsafeURLError as e:
             logger.warning("Dense search blocked for KB '%s': %s", req.kb_name, e)
             kb_error = f"KB '{req.kb_name}' blocked: {e}"
@@ -1190,7 +1205,7 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
         try:
             lex_cfg = KBConfig(**{**kb_cfg.model_dump(), "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/lexical")})
             with metrics.timer("retrieval.lexical", name, kb=req.kb_name):
-                lexical_cands = KBClient(lex_cfg).query(req.label)
+                lexical_cands = KBClient(lex_cfg, **pkw).query(req.label)
         except UnsafeURLError as e:
             logger.warning("Lexical search blocked for KB '%s': %s", req.kb_name, e)
             kb_error = f"KB '{req.kb_name}' blocked: {e}"
@@ -1217,7 +1232,7 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
                 reranker = _get_reranker(
                     cfg.llm_model, cfg.llm_top_n, cfg.llm_prompt, cfg.llm_api_key,
                     provider=cfg.llm_provider, base_url=cfg.llm_base_url,
-                    cache_only=cfg.llm_cache_only,
+                    cache_only=cfg.llm_cache_only, **pkw,
                 )
                 with metrics.timer("rerank.llm", name, provider=cfg.llm_provider, model=cfg.llm_model):
                     result = reranker.rank(req.label, req.context, fused)
@@ -1281,7 +1296,8 @@ def graph_candidates(name: str, req: GraphCandidateRequest, user=Depends(session
     if not cfg.enable_graph:
         return {"nodes": [], "edges": [], "enabled": False}
     try:
-        result = resolve_graph_client(cfg, _GRAPH_POOL).candidate_graph(req.ids, req.neighbor_limit)
+        gc = resolve_graph_client(cfg, _GRAPH_POOL, **_strict_kw(policy_for(name)))
+        result = gc.candidate_graph(req.ids, req.neighbor_limit)
         return {**result.to_dict(), "enabled": True}
     except GraphError as e:
         logger.warning("Graph candidate query failed: %s", e)
@@ -1299,7 +1315,8 @@ def graph_document(name: str, req: GraphDocumentRequest, user=Depends(session_ac
     if not cfg.enable_graph:
         return {"nodes": [], "edges": [], "enabled": False}
     try:
-        result = resolve_graph_client(cfg, _GRAPH_POOL).document_graph(req.cuis)
+        gc = resolve_graph_client(cfg, _GRAPH_POOL, **_strict_kw(policy_for(name)))
+        result = gc.document_graph(req.cuis)
         return {**result.to_dict(), "enabled": True}
     except GraphError as e:
         logger.warning("Graph document query failed: %s", e)
@@ -1311,19 +1328,20 @@ class GraphOptimizeRequest(BaseModel):
     kb_name: str
 
 
-def _retrieve_fused(kb_cfg: KBConfig, label: str):
+def _retrieve_fused(kb_cfg: KBConfig, label: str, policy: OutboundPolicy = ADMIN):
     """Dense + lexical candidates for a label, fused (mirrors get_candidates)."""
+    pkw = _strict_kw(policy)
     dense, lexical = [], []
     if kb_cfg.enable_dense:
         try:
             dcfg = KBConfig(**{**kb_cfg.model_dump(), "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/dense")})
-            dense = KBClient(dcfg).query(label)
+            dense = KBClient(dcfg, **pkw).query(label)
         except Exception as e:
             logger.warning("optimize: dense failed for %r: %s", label, e)
     if kb_cfg.enable_lexical:
         try:
             lcfg = KBConfig(**{**kb_cfg.model_dump(), "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/lexical")})
-            lexical = KBClient(lcfg).query(label)
+            lexical = KBClient(lcfg, **pkw).query(label)
         except Exception as e:
             if "503" not in str(e):
                 logger.warning("optimize: lexical failed for %r: %s", label, e)
@@ -1373,6 +1391,7 @@ def graph_optimize(name: str, req: GraphOptimizeRequest, user=Depends(annotator_
     same = df.index[df[cfg.doc_id_col].astype(str).str.strip() == doc_id].tolist()
     out_df = load_output(_out(name, user), df, [k.name for k in cfg.kbs])
     fixed, saved = _saved_pins(out_df, same, kb_cfg.name)
+    pkw = _strict_kw(policy_for(name))
 
     # retrieve candidate IDs per unsaved mention (top-N, capped to the LLM/graph budget)
     top_n = max(5, cfg.llm_top_n)
@@ -1385,11 +1404,11 @@ def graph_optimize(name: str, req: GraphOptimizeRequest, user=Depends(annotator_
         labels[int(i)] = label          # saved rows too: same-text mentions must not anchor each other
         if int(i) in saved:
             continue
-        fused = _retrieve_fused(kb_cfg, label)
+        fused = _retrieve_fused(kb_cfg, label, **pkw)
         mention_candidates.append((int(i), [(c.id, c.score) for c in fused[:top_n]]))
 
     try:
-        result = resolve_graph_client(cfg, _GRAPH_POOL).optimize_selection(
+        result = resolve_graph_client(cfg, _GRAPH_POOL, **pkw).optimize_selection(
             mention_candidates, fixed=fixed, pin_threshold=cfg.graph_pin_threshold,
             switch_margin=cfg.graph_switch_margin, labels=labels)
         result["kept_saved"] = len(saved)      # saved annotations Auto-match left untouched
@@ -1433,8 +1452,9 @@ def graph_optimize_all(name: str, skip_annotated: bool = True,
     docs_done = 0
     edges_before_total = edges_after_total = 0
 
+    pkw = _strict_kw(policy_for(name))
     try:
-        gc = resolve_graph_client(cfg, _GRAPH_POOL)
+        gc = resolve_graph_client(cfg, _GRAPH_POOL, **pkw)
     except GraphError as e:
         return {"enabled": True, "error": str(e)}
 
@@ -1462,7 +1482,7 @@ def graph_optimize_all(name: str, skip_annotated: bool = True,
             label = str(df.at[i, cfg.label_column] or "").strip()
             if not label:
                 continue
-            fused = _retrieve_fused(kb_cfg, label)
+            fused = _retrieve_fused(kb_cfg, label, **pkw)
             mention_candidates.append((int(i), [(c.id, c.score) for c in fused[:top_n]]))
 
         if not mention_candidates:

@@ -224,7 +224,10 @@ class Neo4jGraphClient:
         schema: GraphSchema | None = None,
         *,
         _use_settings: bool = True,
+        strict: bool = False,
     ):
+        # strict: a self-service session's graph (encrypted, public address only)
+        self.strict = strict
         if _use_settings:
             settings = load_neo4j_settings()
             self.uri = uri or settings["uri"]
@@ -247,15 +250,17 @@ class Neo4jGraphClient:
         self._closed = False
 
     @classmethod
-    def from_connection(cls, conn) -> "Neo4jGraphClient":
-        """Build a client purely from a session's GraphConnection (no neo4j.yaml)."""
+    def from_connection(cls, conn, policy=None) -> "Neo4jGraphClient":
+        """Build a client purely from a session's GraphConnection (no neo4j.yaml).
+
+        ``policy`` is an ``eltool.outbound.OutboundPolicy`` (default: ADMIN)."""
         schema = GraphSchema(
             node_label=conn.node_label, id_prop=conn.id_prop, rel_type=conn.rel_type,
             rel_prop=conn.rel_prop, name_prop=conn.name_prop,
             rel_include=list(conn.rel_include), rel_exclude=list(conn.rel_exclude),
         )
         return cls(conn.uri, conn.user, conn.password, conn.database, schema,
-                   _use_settings=False)
+                   _use_settings=False, strict=bool(policy and policy.strict))
 
     def ping(self) -> int:
         """Count nodes with the configured label; proves connectivity + schema."""
@@ -273,7 +278,7 @@ class Neo4jGraphClient:
             except ImportError as e:  # pragma: no cover
                 raise GraphError("neo4j driver not installed (pip install neo4j).") from e
             try:
-                uri = check_neo4j_uri(self.uri)
+                uri = check_neo4j_uri(self.uri, strict=self.strict)
             except UnsafeURLError as e:
                 raise GraphError(str(e)) from e
             try:
