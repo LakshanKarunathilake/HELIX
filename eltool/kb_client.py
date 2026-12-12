@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
 import requests
 
-from . import limits
+from . import limits, pinning
 from .config import KBConfig
 from .hosting import check_outbound_url
 from .outbound import ADMIN, OutboundPolicy
@@ -76,18 +77,35 @@ def _raise_on_redirect(resp) -> None:
 _CHUNK = 8192
 
 
+# The library's own functions, which a self-service call replaces with the
+# same request on a pinned session.
+_VERBS = {requests.api.get: "GET", requests.api.post: "POST"}
+
+
+def _open(method, url: str, stack: ExitStack, **kw):
+    """Send a self-service request on a session pinned to checked addresses
+    (``pinning.pinned_requests_session``), kept open by ``stack``."""
+    verb = _VERBS.get(method)
+    if verb is None:
+        # Not the requests library: a stand-in a test put in its place.
+        return method(url, **kw)
+    session = stack.enter_context(pinning.pinned_requests_session(url))
+    return session.request(verb, url, **kw)
+
+
 def _send(method, url: str, policy: OutboundPolicy, **kw):
     """Send one KB request and return ``(response, json body)``.
 
     Admin: exactly as before (the reply is read whole). Self-service: the call
-    takes one of the owner's slots and counts against their hour, and the reply
-    is streamed and dropped once it passes ``max_response_kb``.
+    takes one of the owner's slots and counts against their hour, it connects
+    only to a checked public address of the host, and the reply is streamed
+    and dropped once it passes ``max_response_kb``.
     """
     if not policy.strict:
         resp = method(url, **kw)
         return resp, None
-    with limits.outbound_call(policy):
-        resp = method(url, stream=True, **kw)
+    with limits.outbound_call(policy), ExitStack() as stack:
+        resp = _open(method, url, stack, stream=True, **kw)
         try:
             _raise_on_redirect(resp)
             if resp.status_code == 404:

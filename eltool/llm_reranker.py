@@ -32,7 +32,8 @@ from typing import Any, Callable, Iterator, Sequence
 
 import httpx  # an openai and anthropic dependency
 
-from eltool import limits
+from eltool import limits, pinning
+from eltool.hosting import UnsafeURLError
 from eltool.outbound import ADMIN, OutboundPolicy
 
 logger = logging.getLogger(__name__)
@@ -84,8 +85,27 @@ class ResponseTooLarge(ReplyRefused):
 
 
 def _base_transport() -> httpx.BaseTransport:
-    """The real network transport under the size cap; tests replace it."""
-    return httpx.HTTPTransport()
+    """The real network transport under a self-service session's size cap: it
+    connects only to checked public addresses. Tests replace it."""
+    return pinning.PinnedHTTPTransport()
+
+
+# The only request headers a self-service OpenAI-compatible call sends. The SDK
+# also reads OPENAI_ORG_ID, OPENAI_PROJECT_ID and OPENAI_CUSTOM_HEADERS from the
+# server's environment; those must not reach a host the session's owner chose.
+# host, content-length and transfer-encoding frame the request; accept-encoding
+# is set by the size cap.
+_ALLOWED_HEADERS = frozenset({
+    "authorization", "content-type", "accept", "user-agent",
+    "host", "content-length", "transfer-encoding", "accept-encoding",
+})
+
+
+def _drop_unlisted_headers(request: httpx.Request) -> None:
+    for name in list(request.headers.keys()):
+        low = name.lower()
+        if low not in _ALLOWED_HEADERS and not low.startswith("x-stainless-"):
+            del request.headers[name]
 
 
 class _CappedStream(httpx.SyncByteStream):
@@ -177,11 +197,12 @@ class _CappedTransport(httpx.BaseTransport):
         self._inner.close()
 
 
-def _refusal(exc: BaseException) -> ReplyRefused | None:
-    """The ReplyRefused behind ``exc`` (an SDK may wrap it), if any."""
+def _refusal(exc: BaseException) -> ReplyRefused | UnsafeURLError | None:
+    """The ReplyRefused, or the refused address, behind ``exc`` (an SDK may
+    wrap it), if any."""
     seen = set()
     while exc is not None and id(exc) not in seen:
-        if isinstance(exc, ReplyRefused):
+        if isinstance(exc, (ReplyRefused, UnsafeURLError)):
             return exc
         seen.add(id(exc))
         exc = exc.__cause__ or exc.__context__
@@ -368,12 +389,17 @@ class LLMReranker:
         return self._client
 
     def _http_client(self):
-        """No redirects; for a self-service session, replies capped in size."""
+        """No redirects. For a self-service session also: connections only to
+        checked public addresses (``pinning``), replies capped in size, the
+        server's environment ignored, and for the OpenAI-compatible provider
+        only the allowed request headers."""
         if not self.policy.strict:
             return httpx.Client(follow_redirects=False, timeout=self.timeout)
-        return httpx.Client(
-            follow_redirects=False, timeout=self.timeout,
+        hooks = {"request": [_drop_unlisted_headers]} if self.provider == "openai" else {}
+        return pinning.pinned_httpx_client(
+            self.base_url, self.timeout,
             transport=_CappedTransport(_base_transport(), limits.max_response_bytes),
+            event_hooks=hooks,
         )
 
     # shared schema + prompt + result assembly across providers -----------------
@@ -526,6 +552,10 @@ class LLMReranker:
         }
         if self.CACHE_NAMESPACE:
             body["ns"] = self.CACHE_NAMESPACE
+        if self.policy.strict or not self.allow_server_key:
+            # A self-service answer never shares an entry with one produced
+            # with the server's key (admin keys are unchanged by this field).
+            body["strict"] = True
         if extra is not None:
             body["extra"] = extra
         payload = json.dumps(body, sort_keys=True, ensure_ascii=False)
