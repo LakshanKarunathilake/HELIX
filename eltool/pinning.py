@@ -27,7 +27,10 @@ from __future__ import annotations
 
 import socket
 import ssl
-from typing import Iterable
+import threading
+import time
+from contextlib import contextmanager
+from typing import Callable, Iterable, Iterator
 from urllib.parse import urlsplit
 
 import httpx
@@ -46,6 +49,111 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 # example after an upgrade changed an internal this module relies on): the
 # call is not made rather than made unpinned.
 CANNOT_VERIFY = "Could not verify this connection, so it was not made."
+
+
+# ── the wall-clock deadline of one self-service call ─────────────────────────
+#
+# Socket timeouts bound each read, not a whole call: a server that sends one
+# byte just inside the timeout could hold a worker thread for ever. A strict
+# call therefore runs inside ``deadline(seconds)``. Every socket ``_dial``
+# opens in that call (and the TLS socket made from it) is watched: when the
+# time is up a timer shuts them down, which wakes any read blocked on them,
+# and the readers check ``passed()`` between chunks. A caller that sees an
+# error after ``passed()`` reports the call as too slow.
+
+# The clock deadlines count with; tests replace it to move time.
+_clock = time.monotonic
+_current = threading.local()
+
+
+def _shutdown(sock) -> None:
+    try:
+        # the plain socket method: wakes a blocked read without touching the
+        # TLS object another thread may be reading through
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+class CallDeadline:
+    """The time left for one outbound call, and what to cut when it is over."""
+
+    def __init__(self, seconds: float):
+        self.seconds = max(0.0, float(seconds))
+        self._end = _clock() + self.seconds
+        self._lock = threading.Lock()
+        self._socks: list = []
+        self._callbacks: list[Callable[[], None]] = []
+        self._expired = False
+        self._finished = False
+        self._timer = threading.Timer(self.seconds, self.expire)
+        self._timer.daemon = True
+
+    def remaining(self) -> float:
+        return 0.0 if self._expired else max(0.0, self._end - _clock())
+
+    def passed(self) -> bool:
+        return self._expired or self._end - _clock() <= 0
+
+    def watch(self, sock) -> None:
+        """Shut ``sock`` down if the deadline passes while the call runs."""
+        with self._lock:
+            if self._finished:
+                return
+            if self._expired:
+                _shutdown(sock)
+                return
+            self._socks.append(sock)
+
+    def on_expire(self, fn: Callable[[], None]) -> None:
+        """Call ``fn`` (best effort) if the deadline passes while the call runs."""
+        with self._lock:
+            if not self._finished:
+                self._callbacks.append(fn)
+
+    def expire(self) -> None:
+        # under the lock, so finish() (after which the call's sockets may be
+        # closed and their numbers reused) never runs alongside it
+        with self._lock:
+            if self._finished or self._expired:
+                return
+            self._expired = True
+            for sock in self._socks:
+                _shutdown(sock)
+            for fn in self._callbacks:
+                try:
+                    fn()
+                except Exception:   # best effort: the sockets are already cut
+                    pass
+
+    def start(self) -> None:
+        self._timer.start()
+
+    def finish(self) -> None:
+        with self._lock:
+            self._finished = True
+            self._socks.clear()
+            self._callbacks.clear()
+        self._timer.cancel()
+
+
+def current_deadline() -> CallDeadline | None:
+    """The deadline of the call running on this thread, if any."""
+    return getattr(_current, "deadline", None)
+
+
+@contextmanager
+def deadline(seconds: float) -> Iterator[CallDeadline]:
+    """Run the block as one outbound call of at most ``seconds`` (wall clock)."""
+    dl = CallDeadline(seconds)
+    previous = current_deadline()
+    _current.deadline = dl
+    dl.start()
+    try:
+        yield dl
+    finally:
+        dl.finish()
+        _current.deadline = previous
 
 
 def resolve_checked(host: str, port: int, *, strict: bool) -> list[str]:
@@ -71,18 +179,31 @@ def _dial(host: str, port: int, timeout: float | None,
     The addresses are tried in the order of the answer; the next is tried only
     if a connect fails. No address outside the checked answer is ever tried,
     and no second lookup is made (the socket is given an address, not a name).
+    ``timeout`` is one budget for all the addresses together (not one each),
+    and never more than the time left in the call's ``deadline``; the socket
+    is watched by that deadline.
     """
     last: OSError | None = None
+    dl = current_deadline()
+    end = None if timeout is None else _clock() + timeout
     for ip in resolve_checked(host, port, strict=True):
+        left = None if end is None else end - _clock()
+        if dl is not None:
+            left = dl.remaining() if left is None else min(left, dl.remaining())
+        if left is not None and left <= 0:
+            last = socket.timeout(f"Connection to {host} timed out")
+            break
         family = socket.AF_INET6 if ":" in ip else socket.AF_INET
         sock = socket.socket(family, socket.SOCK_STREAM)
         try:
             for opt in socket_options or ():
                 sock.setsockopt(*opt)
-            if timeout is not None:
-                sock.settimeout(timeout)
+            if left is not None:
+                sock.settimeout(left)
             if source_address:
                 sock.bind(source_address)
+            if dl is not None:
+                dl.watch(sock)
             sock.connect((ip, port))
             return sock
         except OSError as e:
@@ -109,6 +230,9 @@ class _PinnedConnectionMixin:
         if not self._pinned_dialled:
             self.close()
             raise UnsafeURLError(CANNOT_VERIFY)
+        dl = current_deadline()
+        if dl is not None and self.sock is not None:
+            dl.watch(self.sock)     # the TLS socket made from the dialled one
 
     def _new_conn(self) -> socket.socket:
         self._pinned_dialled = True
@@ -247,6 +371,20 @@ def _pinned_backend_class():
     import httpcore
     from httpcore._backends.sync import SyncStream  # the stream SyncBackend returns
 
+    class _WatchedStream(SyncStream):
+        """A stream whose TLS socket is watched by the call's deadline too."""
+
+        def start_tls(self, *args, **kwargs):
+            stream = super().start_tls(*args, **kwargs)
+            dl = current_deadline()
+            if dl is not None:
+                sock = getattr(stream, "_sock", None)
+                if not isinstance(sock, socket.socket):
+                    stream.close()      # cannot be cut off in time: refuse
+                    raise UnsafeURLError(CANNOT_VERIFY)
+                dl.watch(sock)
+            return stream
+
     class _PinnedBackend(httpcore.NetworkBackend):
         """httpcore backend whose TCP connects go to a checked address.
         httpcore then starts TLS with ``server_hostname`` set to the original
@@ -266,7 +404,7 @@ def _pinned_backend_class():
                 raise httpcore.ConnectTimeout(str(e)) from e
             except OSError as e:
                 raise httpcore.ConnectError(str(e)) from e
-            return SyncStream(sock)
+            return _WatchedStream(sock)
 
         def connect_unix_socket(self, path, timeout=None, socket_options=None):
             raise UnsafeURLError("A pinned connection does not use a Unix socket")
@@ -359,6 +497,10 @@ _NEO4J_RESERVED_OPTIONS = {"resolver", "ssl_context", "trusted_certificates", "e
 # The self-test name: reserved (RFC 2606), so it never resolves if the driver
 # ever looked up the name instead of the resolver's answer.
 _NEO4J_PROBE = ("pin-check.invalid", 7687, "192.0.2.1")
+# The driver's deadline for getting a connection, opening it included (connect,
+# TLS, hello): a server that answers slowly cannot hold the caller longer.
+# Reads after that are bounded by the caller's ``deadline``.
+NEO4J_ACQUISITION_TIMEOUT = 30.0
 
 
 def _checked_neo4j_resolver(resolved_cls):
@@ -451,6 +593,9 @@ def neo4j_driver_pinned(uri: str, auth: tuple[str, str], **kwargs):
         raise
     except Exception as e:      # an internal moved: refuse, do not go unpinned
         raise UnsafeURLError(CANNOT_VERIFY) from e
+    kwargs["connection_acquisition_timeout"] = min(
+        float(kwargs.get("connection_acquisition_timeout") or NEO4J_ACQUISITION_TIMEOUT),
+        NEO4J_ACQUISITION_TIMEOUT)
     driver = GraphDatabase.driver(uri, auth=auth, resolver=resolver, **kwargs)
     try:
         _require_neo4j_pinned(driver, resolver, scheme in _NEO4J_VERIFIED_SCHEMES)

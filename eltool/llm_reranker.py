@@ -120,6 +120,9 @@ class _CappedStream(httpx.SyncByteStream):
         total = 0
         d = zlib.decompressobj(32 + zlib.MAX_WBITS) if self._compressed else None
         for chunk in self._inner:
+            dl = pinning.current_deadline()
+            if dl is not None and dl.passed():
+                raise ReplyRefused(limits.TOO_SLOW)
             if d is None:
                 total += len(chunk)
                 if total > self._cap:
@@ -462,13 +465,22 @@ class LLMReranker:
         message, so callers degrade as for any other re-rank failure."""
         try:
             with limits.outbound_call(self.policy):
-                slots = _LLM_SLOTS
+                # self-service sessions have their own slots, so they can never
+                # make an admin session's model look busy (nor the reverse)
+                slots = limits.self_llm_semaphore() if self.policy.strict else _LLM_SLOTS
                 if not slots.acquire(timeout=LLM_QUEUE_SECONDS):
                     raise LLMRerankError("The model is busy with other requests — try again shortly.")
                 try:
-                    if self.provider == "openai":
-                        return self._request_openai(user_text, schema, tool_name)
-                    return self._request_anthropic(user_text, schema, tool_name)
+                    if not self.policy.strict:
+                        return self._send_request(user_text, schema, tool_name)
+                    # the whole request (connect, reply) within its timeout
+                    with pinning.deadline(self.timeout) as dl:
+                        try:
+                            return self._send_request(user_text, schema, tool_name)
+                        except Exception as e:
+                            if dl.passed():
+                                raise LLMRerankError(limits.TOO_SLOW) from e
+                            raise
                 finally:
                     slots.release()
         except limits.LimitExceeded as e:
@@ -478,6 +490,11 @@ class LLMReranker:
             if refused is not None:
                 raise LLMRerankError(str(refused)) from e
             raise
+
+    def _send_request(self, user_text, schema, tool_name) -> dict[str, Any]:
+        if self.provider == "openai":
+            return self._request_openai(user_text, schema, tool_name)
+        return self._request_anthropic(user_text, schema, tool_name)
 
     def _request_anthropic(self, user_text, schema, tool_name) -> dict[str, Any]:
         client = self._client_lazy()

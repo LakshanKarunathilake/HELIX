@@ -93,33 +93,55 @@ def _open(method, url: str, stack: ExitStack, **kw):
     return session.request(verb, url, **kw)
 
 
+def _budget(kw: dict) -> float:
+    """The wall-clock budget of one KB call: its ``timeout`` (15 s by default)."""
+    t = kw.get("timeout")
+    if isinstance(t, (tuple, list)):
+        t = max((x for x in t if x is not None), default=None)
+    return float(t) if t else 15.0
+
+
+def _close(resp) -> None:
+    close = getattr(resp, "close", None)
+    if close is not None:
+        close()
+
+
 def _send(method, url: str, policy: OutboundPolicy, **kw):
     """Send one KB request and return ``(response, json body)``.
 
-    Admin: exactly as before (the reply is read whole). Self-service: the call
-    takes one of the owner's slots and counts against their hour, it connects
-    only to a checked public address of the host, and the reply is streamed
-    and dropped once it passes ``max_response_kb``.
+    Admin: exactly as before (the reply is read whole); a non-admin caller of
+    an admin-made session counts against their own limits (``limits``).
+    Self-service: the call takes one of the owner's slots and a place under the
+    shared cap and counts against their hour, it connects only to a checked
+    public address of the host, the whole call (connect, reply) must finish
+    within its timeout, and the reply is streamed and dropped once it passes
+    ``max_response_kb``.
     """
     if not policy.strict:
-        resp = method(url, **kw)
+        with limits.outbound_call(policy):
+            resp = method(url, **kw)
         return resp, None
     with limits.outbound_call(policy), ExitStack() as stack:
-        resp = _open(method, url, stack, stream=True, **kw)
-        try:
-            _raise_on_redirect(resp)
-            if resp.status_code == 404:
-                return resp, None
-            resp.raise_for_status()
-            return resp, _read_capped(resp, limits.max_response_bytes())
-        finally:
-            close = getattr(resp, "close", None)
-            if close is not None:
-                close()
+        # the deadline ends before the stack closes the reply and the session
+        with pinning.deadline(_budget(kw)) as dl:
+            try:
+                resp = _open(method, url, stack, stream=True, **kw)
+                stack.callback(_close, resp)
+                _raise_on_redirect(resp)
+                if resp.status_code == 404:
+                    return resp, None
+                resp.raise_for_status()
+                return resp, _read_capped(resp, limits.max_response_bytes(), dl)
+            except Exception as e:
+                if dl.passed():
+                    raise ValueError(limits.TOO_SLOW) from e
+                raise
 
 
-def _read_capped(resp, cap: int) -> Any:
-    """The JSON body of a streamed reply, read only up to ``cap`` bytes."""
+def _read_capped(resp, cap: int, dl: "pinning.CallDeadline | None" = None) -> Any:
+    """The JSON body of a streamed reply, read only up to ``cap`` bytes (and,
+    with ``dl``, only while the call's deadline has not passed)."""
     try:
         announced = int((resp.headers or {}).get("Content-Length") or 0)
     except (TypeError, ValueError):
@@ -132,6 +154,8 @@ def _read_capped(resp, cap: int) -> Any:
         return resp.json()
     buf = bytearray()
     for chunk in resp.iter_content(chunk_size=_CHUNK):
+        if dl is not None and dl.passed():
+            raise ValueError(limits.TOO_SLOW)
         buf += chunk
         if len(buf) > cap:
             raise ValueError(limits.TOO_LARGE)

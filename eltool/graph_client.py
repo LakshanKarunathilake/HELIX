@@ -23,9 +23,11 @@ interpolated Cypher injection-safe.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
+import socket
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -43,6 +45,8 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MAX_CANDIDATE_IDS = 200
 MAX_NEIGHBOR_LIMIT = 100
 QUERY_TIMEOUT_SECONDS = 30
+# The most records one self-service query may return (with max_response_kb).
+MAX_STRICT_RECORDS = 50_000
 _NON_ALNUM = re.compile(r"[^0-9a-z]+")
 
 
@@ -164,6 +168,38 @@ def load_neo4j_settings() -> dict[str, Any]:
 
 class GraphError(RuntimeError):
     """Raised when a graph query cannot be completed; callers degrade gracefully."""
+
+
+def _read_records(result, dl) -> list[dict[str, Any]]:
+    """The records of a self-service query, read while ``dl`` has not passed,
+    and only up to ``MAX_STRICT_RECORDS`` records and ``max_response_kb``
+    (each record counted as its JSON size): past either, ``GraphError(TOO_LARGE)``."""
+    cap = limits.max_response_bytes()
+    out: list[dict[str, Any]] = []
+    size = 0
+    for record in result:
+        if dl.passed():
+            raise GraphError(limits.TOO_SLOW)
+        data = record.data()
+        size += len(json.dumps(data, default=str, ensure_ascii=False).encode("utf-8"))
+        out.append(data)
+        if len(out) > MAX_STRICT_RECORDS or size > cap:
+            raise GraphError(limits.TOO_LARGE)
+    return out
+
+
+def _shutdown_driver_sockets(driver) -> None:
+    """Shut down every socket of ``driver``'s pool (best effort), which wakes a
+    read blocked on one. Used when a self-service query runs out of time."""
+    pool = getattr(driver, "_pool", None)
+    for conns in list((getattr(pool, "connections", None) or {}).values()):
+        for conn in list(conns):
+            raw = getattr(getattr(conn, "socket", None), "_socket", None)
+            if raw is not None:
+                try:
+                    socket.socket.shutdown(raw, socket.SHUT_RDWR)
+                except (OSError, ValueError, TypeError):
+                    pass
 
 
 class GraphDriverError(GraphError):
@@ -299,6 +335,8 @@ class Neo4jGraphClient:
                 # with TLS still verifying the original host name
                 from eltool import pinning
                 try:
+                    # (the pinned driver has its own deadline for opening a
+                    # connection; reads are bounded by _run_strict)
                     driver = pinning.neo4j_driver_pinned(
                         uri, (self.user, self.password), connection_timeout=10)
                 except UnsafeURLError as e:
@@ -320,19 +358,44 @@ class Neo4jGraphClient:
 
     def _run(self, cypher: str, **params) -> list[dict[str, Any]]:
         # A self-service graph: each query (with the connect it may need) takes
-        # one of the owner's slots and counts against their hour. Admin: no-op.
-        # LimitExceeded is raised as is, never as a GraphError.
-        policy = OutboundPolicy(getattr(self, "strict", False), getattr(self, "owner_id", None))
+        # one of the owner's slots and counts against their hour. Admin: no-op
+        # (a non-admin caller of an admin-made session counts against their
+        # own limits). LimitExceeded is raised as is, never as a GraphError.
+        strict = getattr(self, "strict", False)
+        policy = OutboundPolicy(strict, getattr(self, "owner_id", None))
         with limits.outbound_call(policy):
-            driver = self._driver_lazy()
+            if not strict:
+                driver = self._driver_lazy()
+                try:
+                    from neo4j import Query
+                    query = Query(cypher, timeout=QUERY_TIMEOUT_SECONDS)
+                    with driver.session(database=self.database) as sess:
+                        return [r.data() for r in sess.run(query, **params)]
+                except GraphError:
+                    raise
+                except Exception as e:
+                    raise GraphDriverError(f"Cypher query failed: {e}") from e
+            return self._run_strict(cypher, params)
+
+    def _run_strict(self, cypher: str, params: dict) -> list[dict[str, Any]]:
+        """A self-service query: the whole of it (connect, query, reading the
+        records) within ``QUERY_TIMEOUT_SECONDS`` of wall-clock time, and the
+        reply cut off past ``MAX_STRICT_RECORDS`` records or ``max_response_kb``."""
+        from eltool import pinning
+        with pinning.deadline(QUERY_TIMEOUT_SECONDS) as dl:
+            # the driver opens its own sockets: cut them when the time is up
+            dl.on_expire(lambda: _shutdown_driver_sockets(self._driver))
             try:
+                driver = self._driver_lazy()
                 from neo4j import Query
                 query = Query(cypher, timeout=QUERY_TIMEOUT_SECONDS)
                 with driver.session(database=self.database) as sess:
-                    return [r.data() for r in sess.run(query, **params)]
-            except GraphError:
-                raise
+                    return _read_records(sess.run(query, **params), dl)
             except Exception as e:
+                if dl.passed():
+                    raise GraphError(limits.TOO_SLOW) from e
+                if isinstance(e, GraphError):
+                    raise
                 raise GraphDriverError(f"Cypher query failed: {e}") from e
 
     def close(self) -> None:

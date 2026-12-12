@@ -7,6 +7,7 @@ Run from the ELTool root:
 from __future__ import annotations
 
 import csv
+import functools
 import glob
 import io
 import json
@@ -227,6 +228,21 @@ def _check_confined(cfg: SessionConfig, name: str) -> None:
     if not ok:
         raise HTTPException(400, "This session's input file is outside its session folder.")
     _check_context_folder(cfg.context_folder, name)
+
+
+def _caller_limited(route):
+    """Route decorator: while the route runs, a non-admin caller's outbound
+    calls on an admin-made session count against their own hourly and
+    parallel limits (keyed on their user id). Admins and auth off stay
+    unlimited; a self-service session's calls count against its owner, as
+    before, whoever calls."""
+    @functools.wraps(route)
+    def wrapper(*args, **kwargs):
+        user = kwargs.get("user")
+        uid = user.id if user is not None and user.role != "admin" else None
+        with limits.limit_caller(uid):
+            return route(*args, **kwargs)
+    return wrapper
 
 
 def _strict_kw(policy: OutboundPolicy) -> dict:
@@ -938,6 +954,7 @@ def _read_context(folder: Path, doc_id: str) -> str | None:
 
 
 @app.get("/api/sessions/{name}/rows/{idx}")
+@_caller_limited
 def get_row(name: str, idx: int, user=Depends(session_access)):
     cfg = _load_cfg(name)
     df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
@@ -1302,6 +1319,7 @@ def _pick_best(dense: list, lexical: list, entity_type: str, threshold: float):
 
 
 @app.get("/api/sessions/{name}/kb/{kb_name}/entity/{entity_id:path}")
+@_caller_limited
 def lookup_entity(name: str, kb_name: str, entity_id: str, user=Depends(session_access)):
     """Resolve a manually typed id against the KB index.
 
@@ -1356,6 +1374,7 @@ def _require_unchanged(name: str, cfg: SessionConfig) -> None:
 
 
 @app.post("/api/sessions/{name}/auto-annotate")
+@_caller_limited
 def auto_annotate_session(name: str, skip_annotated: bool = True,
                           user=Depends(annotator_access)):
     """Automatically pick and save the best candidate for every unannotated row."""
@@ -1492,6 +1511,7 @@ class CandidateRequest(BaseModel):
 
 
 @app.post("/api/sessions/{name}/candidates")
+@_caller_limited
 def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access)):
   _require_session_name(name)
   with metrics.timer("candidates", name, kb=req.kb_name, mlen=len(req.label or "")):
@@ -1642,6 +1662,7 @@ class GraphCandidateRequest(BaseModel):
 
 
 @app.post("/api/sessions/{name}/graph/candidates")
+@_caller_limited
 def graph_candidates(name: str, req: GraphCandidateRequest, user=Depends(session_access)):
     """Individual level — how one mention's candidates connect to each other + neighbors."""
     cfg = _load_cfg(name)
@@ -1661,6 +1682,7 @@ class GraphDocumentRequest(BaseModel):
 
 
 @app.post("/api/sessions/{name}/graph/document")
+@_caller_limited
 def graph_document(name: str, req: GraphDocumentRequest, user=Depends(session_access)):
     """Document level — subgraph among the accepted CUIs, with isolated-pick flags."""
     cfg = _load_cfg(name)
@@ -1736,6 +1758,7 @@ def _limit_as_429(fn):
 
 
 @app.post("/api/sessions/{name}/graph/optimize")
+@_caller_limited
 def graph_optimize(name: str, req: GraphOptimizeRequest, user=Depends(annotator_access)):
     """Auto-match: break retrieval ties across the document with the graph.
 
@@ -1798,6 +1821,7 @@ def _graph_optimize(name: str, req: GraphOptimizeRequest, user):
 
 
 @app.post("/api/sessions/{name}/graph/optimize-all")
+@_caller_limited
 def graph_optimize_all(name: str, skip_annotated: bool = True,
                        user=Depends(annotator_access)):
     """

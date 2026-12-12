@@ -30,6 +30,8 @@ class SelfServiceSettings:
     calls_per_hour: int
     parallel_calls: int
     max_response_kb: int
+    global_parallel_calls: int
+    llm_parallel: int
     signup_sessions: tuple[str, ...]
 
 
@@ -56,6 +58,11 @@ def settings() -> SelfServiceSettings:
         calls_per_hour=_int("HELIX_SELF_CALLS_PER_HOUR", 20000),
         parallel_calls=_int("HELIX_SELF_PARALLEL_CALLS", 8),
         max_response_kb=_int("HELIX_SELF_MAX_RESPONSE_KB", 2048),
+        # all self-service owners together: outbound calls at the same moment
+        global_parallel_calls=_int("HELIX_SELF_GLOBAL_PARALLEL_CALLS", 12),
+        # all self-service owners together: LLM requests at the same moment
+        # (separate from the admin sessions' HELIX_LLM_MAX_CONCURRENCY slots)
+        llm_parallel=_int("HELIX_SELF_LLM_PARALLEL", 2),
         signup_sessions=tuple(
             p.strip() for p in os.environ.get("HELIX_SIGNUP_SESSIONS", "").split(",")
             if p.strip()),
