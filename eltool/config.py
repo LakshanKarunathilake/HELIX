@@ -153,6 +153,12 @@ class SessionConfig(BaseModel):
     # and excluded from the study's accuracy numbers — turning the flag back off
     # does NOT clean those rows. Never leave on for a real annotation pass.
     debug_show_gold: bool = False
+    # The input column that holds each mention's gold concept id(s), "|"-separated.
+    # It is never sent to the annotator unless debug_show_gold is on (it is also left
+    # out of the info columns). Without it, an admin session falls back to the study
+    # gold file (eval/out/study_gold.csv, keyed by mention_uid); a self-service
+    # session never does.
+    gold_col: str | None = None
     # Mode C: the LLM pre-annotates every row (eval/preannotate.py); the human
     # only works the review/spotcheck queue. See eltool/review.py.
     review_mode: bool = False

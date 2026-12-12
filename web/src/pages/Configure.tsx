@@ -81,6 +81,7 @@ export function Configure() {
   const [reviewMode, setReviewMode] = useState(false)
   const [spotcheckPct, setSpotcheckPct] = useState(10)   // stored as a fraction
   const [debugShowGold, setDebugShowGold] = useState(false)
+  const [goldCol, setGoldCol] = useState('')
   // reduced (self-service) form only
   const [limits, setLimits] = useState<SelfServiceLimits | null>(null)
   const [formErrors, setFormErrors] = useState<FormErrors>(NO_ERRORS)
@@ -143,6 +144,7 @@ export function Configure() {
     if (existingCfg.span_col) setSpanCol(existingCfg.span_col)
     if (existingCfg.auto_select_secs != null) setAutoSelectSecs(existingCfg.auto_select_secs)
     if (existingCfg.debug_show_gold != null) setDebugShowGold(existingCfg.debug_show_gold)
+    if (existingCfg.gold_col) setGoldCol(existingCfg.gold_col)
     if (existingCfg.collect_feedback != null) setCollectFeedback(existingCfg.collect_feedback)
     if (existingCfg.score_tie_threshold != null) setScoreTieThreshold(existingCfg.score_tie_threshold)
     if (existingCfg.entity_type_col) setEntityTypeCol(existingCfg.entity_type_col)
@@ -253,6 +255,7 @@ export function Configure() {
           review_mode: reviewMode,
           review_spotcheck_rate: Math.min(100, Math.max(0, spotcheckPct)) / 100,
           debug_show_gold: debugShowGold,
+          gold_col: goldCol.trim() || null,
         }
         await api.updateSession(sessionName!, updated)
         if (contextZip) {
@@ -290,6 +293,7 @@ export function Configure() {
           review_mode: reviewMode,
           review_spotcheck_rate: Math.min(100, Math.max(0, spotcheckPct)) / 100,
           debug_show_gold: debugShowGold,
+          gold_col: goldCol.trim() || null,
         })
         if (contextZip) {
           const r = await api.uploadContext(created.session_name, contextZip)
@@ -332,6 +336,7 @@ export function Configure() {
     if (!name.trim()) f.name = 'Enter a session name'
     if (!isEdit && !parsed?.tmp_path) f.file = 'Upload a CSV or TSV file'
     if (!labelCol) f.labelColumn = 'Choose the column with the entity names'
+    if (debugShowGold && !goldCol.trim()) f.goldColumn = 'Choose the column that holds the gold answers'
     if (!kb?.name.trim()) f.kbName = 'Name your search server'
     if (!kb?.endpoint_url.trim()) f.kbAddress = 'Add the address of your search server'
     if (enableGraph && !g.uri.trim()) f.graphAddress = 'Add the address of your graph, or turn it off'
@@ -353,6 +358,8 @@ export function Configure() {
       label_column: labelCol,
       info_columns: infoCols,
       doc_id_col: docIdCol || null,
+      debug_show_gold: debugShowGold,
+      gold_col: goldCol.trim() || null,
       kbs: kbs.map(k => ({ ...stripKbFlags(k), headers: k.headers.trim() || (isEdit ? '' : '{}') })),
       enable_llm_rerank: enableLlmRerank,
       llm_provider: llmProvider,
@@ -440,7 +447,9 @@ export function Configure() {
   const columns = parsed?.columns ?? (existingCfg ? [] : [])
 
   if (selfService) {
-    const own = existingCfg ? [existingCfg.label_column, ...existingCfg.info_columns] : []
+    const own = existingCfg
+      ? [existingCfg.label_column, ...existingCfg.info_columns, ...(existingCfg.gold_col ? [existingCfg.gold_col] : [])]
+      : []
     return (
       <SelfServiceForm
         isEdit={isEdit}
@@ -460,6 +469,10 @@ export function Configure() {
         onDocIdCol={setDocIdCol}
         infoCols={infoCols}
         onInfoCols={setInfoCols}
+        debugShowGold={debugShowGold}
+        onDebugShowGold={setDebugShowGold}
+        goldCol={goldCol}
+        onGoldCol={setGoldCol}
         contextZip={contextZip}
         onContextZip={f => { setContextZip(f); setContextMsg('') }}
         contextMsg={contextMsg}
@@ -942,8 +955,28 @@ export function Configure() {
             </span>
           </label>
           <p className="text-xs text-red-600">
-            Displays the correct CUI in the annotator so retrieval failures can be inspected.
-            Read from <code className="bg-red-100 rounded px-1">eval/out/study_gold.csv</code>.
+            Shows the correct concept id(s) in the annotator, and whether the search found them,
+            so you can see where retrieval fails. They are read from a column of your input file
+            (several ids separated by <code className="bg-red-100 rounded px-1">|</code>).
+          </p>
+          <label className="block mt-2 text-xs font-semibold text-red-700" htmlFor="gold-col">
+            Gold column
+          </label>
+          <input
+            id="gold-col"
+            className="input text-sm max-w-xs"
+            list="gold-col-options"
+            placeholder="gold_cui"
+            value={goldCol}
+            onChange={e => setGoldCol(e.target.value)}
+          />
+          <datalist id="gold-col-options">
+            {columns.map(c => <option key={c} value={c} />)}
+          </datalist>
+          <p className="text-xs text-red-600 mt-1">
+            Leave it empty to use the study's gold file
+            (<code className="bg-red-100 rounded px-1">eval/out/study_gold.csv</code>, matched by{' '}
+            <code className="bg-red-100 rounded px-1">mention_uid</code>).
           </p>
           <p className="text-xs text-red-700 font-semibold mt-1">
             Every row saved while this is on is stamped <code className="bg-red-100 rounded px-1">_debug_gold_shown</code>{' '}

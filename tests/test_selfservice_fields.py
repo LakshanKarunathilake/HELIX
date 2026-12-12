@@ -15,7 +15,7 @@ def _body(**extra):
 def test_unknown_and_admin_only_fields_are_dropped():
     out = clamp_for_self_service(
         _body(study_condition="A", review_mode=True, collect_feedback=True,
-              debug_show_gold=True, llm_cache_only=True, context_folder="/etc",
+              llm_cache_only=True, context_folder="/etc",
               owner_id=1, input_path="/x", session_name="evil", junk=1,
               review_spotcheck_rate=0.9),
         owner_name="Ann")
@@ -24,7 +24,6 @@ def test_unknown_and_admin_only_fields_are_dropped():
     assert out["study_condition"] == ""
     assert out["review_mode"] is False
     assert out["collect_feedback"] is False
-    assert out["debug_show_gold"] is False
     assert out["llm_cache_only"] is False
     assert out["context_folder"] is None
 
@@ -83,3 +82,9 @@ def test_input_is_not_mutated():
     out["kbs"][0]["name"] = "changed"
     out["graph"]["uri"] = "changed"
     assert body == before
+
+
+def test_gold_preview_fields_pass_through():
+    out = clamp_for_self_service(_body(debug_show_gold=True, gold_col="gold"), owner_name="Ann")
+    assert out["debug_show_gold"] is True
+    assert out["gold_col"] == "gold"

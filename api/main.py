@@ -502,8 +502,23 @@ class CreateSessionRequest(BaseModel):
     study_condition: str = ""
     collect_feedback: bool = False
     debug_show_gold: bool = False
+    gold_col: str | None = None
     review_mode: bool = False
     review_spotcheck_rate: float = 0.1
+
+
+def _check_gold_col(cfg: SessionConfig, path: Path | str) -> None:
+    """The gold column must be a column of the input file, and not the label."""
+    if not cfg.gold_col:
+        return
+    if cfg.gold_col == cfg.label_column:
+        raise HTTPException(400, "gold_col: The gold column must differ from the label column.")
+    try:
+        columns = list(pd.read_csv(path, sep=cfg.delimiter, nrows=0, dtype=str).columns)
+    except Exception:
+        raise HTTPException(400, "That file could not be read as a CSV or TSV.") from None
+    if cfg.gold_col not in columns:
+        raise HTTPException(400, "gold_col: That column is not in the file.")
 
 
 def _upload_source(req: CreateSessionRequest,
@@ -582,12 +597,14 @@ def create_session(req: CreateSessionRequest, admin=Depends(_may_create)):
             study_condition=req.study_condition,
             collect_feedback=req.collect_feedback,
             debug_show_gold=req.debug_show_gold,
+            gold_col=req.gold_col or None,
             review_mode=req.review_mode,
             review_spotcheck_rate=req.review_spotcheck_rate,
         )
     except ValidationError as e:
         raise HTTPException(400, _safe_validation_error(e))
     _check_hosted_urls(cfg)
+    _check_gold_col(cfg, src)
 
     sess_path.mkdir(parents=True, exist_ok=True)
     # shutil.move, not rename: the upload dir and the sessions volume can be
@@ -673,6 +690,7 @@ def _create_self_service(req: CreateSessionRequest, user: userdb.User) -> dict:
             selfservice.check_self_service_config(cfg)
         except ValueError as e:
             raise HTTPException(400, str(e))
+        _check_gold_col(cfg, src)
         sess_path.mkdir(parents=True)
         made_dir = True
         shutil.move(str(src), str(dest))
@@ -728,6 +746,7 @@ def _self_service_update(name: str, body: dict, existing: SessionConfig,
     except ValueError as e:
         raise HTTPException(400, str(e))
     _check_hosted_urls(cfg, OutboundPolicy(strict=True, owner_id=user.id))
+    _check_gold_col(cfg, cfg.input_path)
     return cfg
 
 
@@ -753,6 +772,7 @@ def update_session(name: str, body: dict = Body(...), admin=Depends(session_owne
             raise HTTPException(400, f"Could not save session ({type(e).__name__})")
         # a self-service session keeps its strict rules when an admin saves it
         _check_hosted_urls(cfg, policy_for(name))
+        _check_gold_col(cfg, cfg.input_path)
     try:
         cfg.save(session_config_path(name))
         df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
@@ -946,6 +966,8 @@ def build_gold_report(gold: str | None, lookup) -> list[dict]:
     return out
 
 
+MAX_GOLD_IDS = 10   # gold concepts looked up per row
+
 _GOLD_FILE = Path(__file__).resolve().parent.parent / "eval" / "out" / "study_gold.csv"
 
 
@@ -1002,22 +1024,35 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
     if cfg.span_col:
         entity_span = str(row.get(cfg.span_col, "") or "")
 
-    # DEBUG ONLY — the gold answer, looked up from the gold file that is
-    # deliberately kept out of session data. Never included unless the session
-    # explicitly asks; rows saved while it is on are stamped as contaminated.
+    # DEBUG ONLY — the gold answer. Never included unless the session explicitly
+    # asks. It comes from the session's gold column when it has one; otherwise an
+    # admin session falls back to the separate study gold file. A self-service
+    # session never reads that file (it is the study's answers, and its mention ids
+    # are guessable). Rows saved while it is on are stamped as contaminated.
     debug_gold: str | None = None
     debug_gold_info: list[dict] = []
     if cfg.debug_show_gold:
-        debug_gold = _lookup_gold(str(row.get("mention_uid", "")).strip())
+        if cfg.gold_col:
+            debug_gold = str(row.get(cfg.gold_col, "") or "").strip()
+        elif not auth_enabled() or userdb.owner_of(name) is None:
+            debug_gold = _lookup_gold(str(row.get("mention_uid", "")).strip())
         if debug_gold and cfg.kbs:
             gold_kb = cfg.kbs[0]
 
             gold_policy = policy_for(name)
 
             def _kb_entity(cid: str):
-                return fetch_entity(gold_kb, cid, **_strict_kw(gold_policy))
+                try:
+                    return fetch_entity(gold_kb, cid, **_strict_kw(gold_policy))
+                except Exception as e:
+                    # a self-service owner gets no library or server text (see _test_error)
+                    raise RuntimeError(_call_error(
+                        e, user, gold_policy, "The search server could not look this up.",
+                        str(e))) from None
 
-            debug_gold_info = build_gold_report(debug_gold, _kb_entity)
+            # a bounded number of lookups, whatever the file holds in the cell
+            shown_ids = "|".join(debug_gold.split("|")[:MAX_GOLD_IDS])
+            debug_gold_info = build_gold_report(shown_ids, _kb_entity)
 
     # Document-level progress: how many mentions in THIS document are annotated.
     doc_progress: dict[str, Any] | None = None
@@ -1053,7 +1088,8 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
         "total": len(df),
         "label": row.get(cfg.label_column, ""),
         "label_column": cfg.label_column,
-        "info": {c: row.get(c, "") for c in cfg.info_columns},
+        # the gold column is never shown as an info column, whatever the config lists
+        "info": {c: row.get(c, "") for c in cfg.info_columns if c != cfg.gold_col},
         "annotations": {kb.name: str(out_df.at[idx, kb.name] or "") for kb in cfg.kbs},
         "context_text": context_text,
         "entity_span": entity_span,

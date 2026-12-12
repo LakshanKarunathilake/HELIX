@@ -207,7 +207,7 @@ def test_owner_edit_ignores_forbidden_fields(owner, login_as, env):
     r = c.put(f"/api/sessions/{name}", json=_edit(
         session_name="someone-else", input_path="/etc/passwd", annotator="Mallory",
         study_condition="ABC", review_mode=True, collect_feedback=True,
-        debug_show_gold=True, llm_cache_only=True, review_spotcheck_rate=0.9,
+        llm_cache_only=True, review_spotcheck_rate=0.9,
         context_folder=str(env), auto_select_secs=9,
         kbs=[{"name": "UMLS", "endpoint_url": KB, "unknown": 1}]))
     assert r.status_code == 200, r.text
@@ -219,7 +219,6 @@ def test_owner_edit_ignores_forbidden_fields(owner, login_as, env):
     assert after["study_condition"] == ""
     assert after["review_mode"] is False
     assert after["collect_feedback"] is False
-    assert after["debug_show_gold"] is False
     assert after["llm_cache_only"] is False
     assert after["review_spotcheck_rate"] == before["review_spotcheck_rate"]
     assert after["context_folder"] == str(session_dir(name) / "context")

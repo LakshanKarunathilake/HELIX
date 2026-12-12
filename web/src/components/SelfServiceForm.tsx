@@ -31,6 +31,10 @@ export interface SelfServiceFormProps {
   onDocIdCol: (v: string) => void
   infoCols: string[]
   onInfoCols: (v: string[]) => void
+  debugShowGold: boolean
+  onDebugShowGold: (v: boolean) => void
+  goldCol: string
+  onGoldCol: (v: string) => void
   contextZip: File | null
   onContextZip: (f: File | null) => void
   contextMsg: string
@@ -103,7 +107,9 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
   const fieldCount = Object.keys(errors.fields).length
   const columnOptions = unique([...p.columns, p.labelCol])
   const docIdOptions = unique([...p.columns, p.docIdCol])
-  const infoOptions = (p.columns.length ? p.columns : p.infoCols).filter(c => c !== p.labelCol)
+  const infoOptions = (p.columns.length ? p.columns : p.infoCols)
+    .filter(c => c !== p.labelCol && c !== p.goldCol)
+  const goldOptions = unique(p.columns).filter(c => c !== p.labelCol)
 
   const testResult = (t?: TestState) => t && (
     <p className={`text-xs mt-1 flex items-center gap-1 ${t.ok ? 'text-green-600' : 'text-red-600'}`}
@@ -212,6 +218,43 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
             </div>
           </div>
         )}
+
+        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3">
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={p.debugShowGold}
+              onChange={e => p.onDebugShowGold(e.target.checked)}
+            />
+            <span className="text-xs font-bold text-red-700 uppercase tracking-wide">
+              Show the gold answer while annotating
+            </span>
+          </label>
+          <p className="text-xs text-red-600 mt-1">
+            For checking your own system: each row shows the correct concept id(s) from a column of
+            your file, and whether your search server found them. Several ids go in one cell,
+            separated by <code className="bg-red-100 rounded px-1">|</code>. Don't use those
+            annotations as unbiased results.
+          </p>
+          {(p.debugShowGold || p.goldCol) && (
+            <div className="mt-2">
+              <label className="label" htmlFor="ss-gold-col">Gold column</label>
+              <input
+                id="ss-gold-col"
+                className={`input max-w-xs ${bad('goldColumn')}`}
+                list="ss-gold-options"
+                placeholder="gold"
+                value={p.goldCol}
+                onChange={e => p.onGoldCol(e.target.value)}
+                aria-invalid={!!errors.fields.goldColumn}
+              />
+              <datalist id="ss-gold-options">
+                {goldOptions.map(c => <option key={c} value={c} />)}
+              </datalist>
+              {fieldError('goldColumn')}
+            </div>
+          )}
+        </div>
 
         <div>
           <label className="label" htmlFor="ss-context">

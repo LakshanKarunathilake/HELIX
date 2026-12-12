@@ -59,6 +59,8 @@ export interface SessionConfig {
   study_condition?: string
   collect_feedback?: boolean
   debug_show_gold?: boolean
+  /** Input column holding each mention's gold concept id(s), "|"-separated. */
+  gold_col?: string | null
   score_tie_threshold?: number
   entity_type_col?: string | null
   enable_llm_rerank?: boolean

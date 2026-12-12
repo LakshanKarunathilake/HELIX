@@ -109,7 +109,7 @@ def test_owner_row_and_membership_exist(owner, login_as):
 def test_forced_fields_ignore_the_body(owner, login_as, env):
     c = _client(login_as, owner)
     r = _create(c, study_condition="ABC", review_mode=True, collect_feedback=True,
-                debug_show_gold=True, llm_cache_only=True, review_spotcheck_rate=0.9,
+                llm_cache_only=True, review_spotcheck_rate=0.9,
                 context_folder=str(env))
     assert r.status_code == 200, r.text
     name = r.json()["session_name"]
@@ -118,7 +118,6 @@ def test_forced_fields_ignore_the_body(owner, login_as, env):
     assert stored["study_condition"] == ""
     assert stored["review_mode"] is False
     assert stored["collect_feedback"] is False
-    assert stored["debug_show_gold"] is False
     assert stored["llm_cache_only"] is False
     assert stored["review_spotcheck_rate"] == SessionConfig.model_fields[
         "review_spotcheck_rate"].default

@@ -5,7 +5,7 @@ export { testMessage } from '@/lib/connectionText'
 
 /** The fields of the self-service form an error can be shown under. */
 export type FieldKey =
-  | 'name' | 'file' | 'labelColumn' | 'docIdColumn' | 'context'
+  | 'name' | 'file' | 'labelColumn' | 'docIdColumn' | 'goldColumn' | 'context'
   | 'kbName' | 'kbAddress' | 'kbHeaders' | 'kbDetails'
   | 'graphAddress' | 'graphUser' | 'graphPassword' | 'graphSchema'
   | 'llmBaseUrl' | 'llmModel' | 'llmKey'
@@ -43,6 +43,7 @@ function place(loc: string, text: string): [FieldKey, string] | null {
   if (l === 'llm_api_key') return ['llmKey', text]
   if (l === 'label_column') return ['labelColumn', text]
   if (l === 'doc_id_col') return ['docIdColumn', text]
+  if (l === 'gold_col') return ['goldColumn', text]
   if (l === 'session_name') return ['name', text]
   return null
 }

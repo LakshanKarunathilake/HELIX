@@ -15,6 +15,8 @@ interface Props {
   onPanelOpen?: (panel: PanelName) => void
   /** The LLM picked this candidate (C4 / LLM re-rank sessions). */
   aiPick?: boolean
+  /** Debug: this candidate is the row's gold answer. */
+  gold?: boolean
 }
 
 function scoreColor(score: number | null) {
@@ -102,7 +104,7 @@ function DefinitionTooltip({ definition, onView }: { definition: string; onView?
   )
 }
 
-export function CandidateCard({ candidate, rank, selected, onSelect, onPanelOpen, aiPick }: Props) {
+export function CandidateCard({ candidate, rank, selected, onSelect, onPanelOpen, aiPick, gold }: Props) {
   const [showAliases, setShowAliases] = useState(false)
 
   const others = (candidate.aliases ?? []).filter(a => a !== candidate.label)
@@ -146,6 +148,11 @@ export function CandidateCard({ candidate, rank, selected, onSelect, onPanelOpen
             {aiPick && (
               <span className="flex-shrink-0 text-[11px] font-semibold text-violet-800 bg-violet-100 rounded-full px-2">
                 AI pick
+              </span>
+            )}
+            {gold && (
+              <span className="flex-shrink-0 text-[11px] font-bold uppercase tracking-wide text-red-700 bg-red-100 ring-1 ring-red-400 rounded-full px-2">
+                Gold
               </span>
             )}
           </div>
