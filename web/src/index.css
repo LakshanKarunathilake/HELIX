@@ -11,6 +11,17 @@
   ::-webkit-scrollbar-thumb:hover { background: #9ca3af; }
 }
 
+/* Phones: iOS zooms the page when a focused field's text is under 16px. */
+@media (max-width: 639px) {
+  input:not([type='checkbox']):not([type='radio']), select, textarea { font-size: 16px !important; }
+  input[type='file'] { max-width: 100%; min-width: 0; }
+}
+
+/* Touch screens: finger-sized buttons. */
+@media (pointer: coarse) {
+  .btn-primary, .btn-secondary, .btn-danger { min-height: 2.5rem; }
+}
+
 @layer components {
   .card { @apply bg-white rounded-xl border border-gray-200 shadow-sm; }
   .btn-primary {

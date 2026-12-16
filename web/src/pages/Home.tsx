@@ -58,7 +58,7 @@ export function Home() {
   const split = role === 'annotator' && mine.length > 0 && sharedWithMe.length > 0
 
   return (
-    <div className="max-w-4xl mx-auto px-6 py-10">
+    <div className="max-w-4xl mx-auto px-4 sm:px-6 py-6 sm:py-10">
       {/* hero */}
       <div className="mb-10">
         <h1 className="text-3xl font-bold mb-1 w-fit bg-gradient-to-r from-cyan-500 via-blue-600 to-fuchsia-500 bg-clip-text text-transparent">
@@ -74,10 +74,10 @@ export function Home() {
       </div>
 
       {/* actions */}
-      <div className="flex items-center justify-between mb-6">
+      <div className="flex items-center justify-between mb-6 max-sm:flex-wrap max-sm:gap-2">
         <h2 className="text-lg font-semibold text-gray-800">Sessions</h2>
         {canCreate && (
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 max-sm:flex-wrap">
             {showQuota && quota && (
               <span className="text-sm text-gray-500">{quota.used} of {quota.max} sessions used</span>
             )}
@@ -166,7 +166,7 @@ function SessionCard({ name, info, canConfigure, canReview }: {
   const complete = !!progress && progress.total > 0 && progress.done >= progress.total
 
   return (
-    <div className="card p-5 flex items-center gap-4 hover:shadow-md transition-shadow">
+    <div className="card p-4 sm:p-5 flex items-center gap-4 max-sm:flex-col max-sm:items-stretch max-sm:gap-3 hover:shadow-md transition-shadow">
       <div className="flex-1 min-w-0">
         <CardTitle name={info.label} complete={complete} tag={info.tag} owner={info.owner} />
         {progress ? (
@@ -175,7 +175,7 @@ function SessionCard({ name, info, canConfigure, canReview }: {
           <p className="text-xs text-gray-400 mt-1 animate-pulse">Loading progress…</p>
         )}
       </div>
-      <div className="flex items-center gap-2 flex-shrink-0">
+      <div className="flex items-center gap-2 flex-shrink-0 max-sm:flex-wrap">
         <ExportMenu name={name} />
         {canReview && (
           <Link className="btn-secondary" to={reviewPath(name)}>
@@ -192,7 +192,7 @@ function SessionCard({ name, info, canConfigure, canReview }: {
           </button>
         )}
         <button
-          className="btn-primary"
+          className="btn-primary max-sm:flex-1 max-sm:justify-center"
           onClick={() => navigate(`/annotate/${name}`)}
         >
           Annotate <ArrowRight className="w-4 h-4" />
@@ -238,8 +238,8 @@ function CardTitle({ name, complete, tag, owner }: {
   owner?: string
 }) {
   return (
-    <div className="flex items-center gap-2">
-      <p className="font-semibold text-gray-900 truncate">{name}</p>
+    <div className="flex items-center gap-2 max-sm:flex-wrap">
+      <p className="font-semibold text-gray-900 truncate max-sm:whitespace-normal max-sm:break-all">{name}</p>
       {tag && (
         <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-600 bg-gray-50 border border-gray-200 rounded-full px-2 py-0.5">
           {tag}
@@ -292,7 +292,7 @@ function ExportMenu({ name }: { name: string }) {
       {open && (
         <>
           <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 mt-1 z-20 w-56 bg-white border border-gray-200 rounded-lg shadow-lg py-1">
+          <div className="absolute right-0 max-sm:right-auto max-sm:left-0 mt-1 z-20 w-56 bg-white border border-gray-200 rounded-lg shadow-lg py-1">
             <button className={item} onClick={() => pick()}>
               <Download className="w-3.5 h-3.5 text-gray-400" /> Annotations (final)
             </button>

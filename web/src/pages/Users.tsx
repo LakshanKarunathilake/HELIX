@@ -22,7 +22,7 @@ const Loading = () => (
 )
 
 const LoadError = ({ what, error }: { what: string; error: unknown }) => (
-  <div className="px-6 pb-6 text-sm text-red-600" role="alert">
+  <div className="px-4 sm:px-6 pb-6 text-sm text-red-600" role="alert">
     Could not load {what}: {errorText(error)}
   </div>
 )
@@ -98,7 +98,7 @@ function InviteForm({ sessions, revocations }: { sessions: string[]; revocations
   }
 
   return (
-    <section className="card p-6 mb-8">
+    <section className="card p-4 sm:p-6 mb-8">
       <h2 className="text-lg font-semibold text-gray-800 mb-4 flex items-center gap-2">
         <MailPlus className="w-5 h-5 text-gray-400" /> Invite
       </h2>
@@ -132,7 +132,7 @@ function InviteForm({ sessions, revocations }: { sessions: string[]; revocations
           <span className="label">Sessions</span>
           <SessionPicker options={sessions} selected={chosen} onChange={setChosen} />
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 max-sm:flex-wrap">
           <button className="btn-primary" type="submit" disabled={create.isPending || !email.trim()}>
             {create.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <MailPlus className="w-4 h-4" />}
             Create invite
@@ -188,28 +188,28 @@ function InvitesTable({ onRevoked }: { onRevoked: () => void }) {
 
   return (
     <section className="card mb-8 overflow-hidden">
-      <h2 className="text-lg font-semibold text-gray-800 px-6 pt-6 pb-3">Invites</h2>
+      <h2 className="text-lg font-semibold text-gray-800 px-4 sm:px-6 pt-6 pb-3">Invites</h2>
       {invites.isLoading && <Loading />}
       {invites.isError && <LoadError what="invites" error={invites.error} />}
       {invites.data && invites.data.length === 0 && (
-        <p className="px-6 pb-6 text-sm text-gray-500">No invites yet.</p>
+        <p className="px-4 sm:px-6 pb-6 text-sm text-gray-500">No invites yet.</p>
       )}
       {invites.data && invites.data.length > 0 && (
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead className="text-left text-xs uppercase tracking-wide text-gray-500 bg-gray-50">
               <tr>
-                <th className="px-6 py-2 font-medium">Email</th>
+                <th className="px-4 sm:px-6 py-2 font-medium">Email</th>
                 <th className="px-3 py-2 font-medium">Role</th>
                 <th className="px-3 py-2 font-medium">Sessions</th>
                 <th className="px-3 py-2 font-medium">Status</th>
-                <th className="px-6 py-2" />
+                <th className="px-4 sm:px-6 py-2" />
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
               {invites.data.map((inv: Invite) => (
                 <tr key={inv.id}>
-                  <td className="px-6 py-2 text-gray-800">{inv.email}</td>
+                  <td className="px-4 sm:px-6 py-2 text-gray-800">{inv.email}</td>
                   <td className="px-3 py-2 text-gray-600">{inv.role}</td>
                   <td className="px-3 py-2 text-gray-600">{inv.session_names.join(', ') || '-'}</td>
                   <td className="px-3 py-2">
@@ -217,7 +217,7 @@ function InvitesTable({ onRevoked }: { onRevoked: () => void }) {
                       {inv.status}
                     </span>
                   </td>
-                  <td className="px-6 py-2 text-right">
+                  <td className="px-4 sm:px-6 py-2 text-right">
                     {inv.status === 'pending' && (
                       <button
                         className="btn-danger !py-1"
@@ -327,20 +327,20 @@ function UsersTable({ sessions }: { sessions: string[] }) {
 
   return (
     <section className="card overflow-hidden">
-      <h2 className="text-lg font-semibold text-gray-800 px-6 pt-6 pb-3 flex items-center gap-2">
+      <h2 className="text-lg font-semibold text-gray-800 px-4 sm:px-6 pt-6 pb-3 flex items-center gap-2">
         <UsersIcon className="w-5 h-5 text-gray-400" /> Users
       </h2>
       {users.isLoading && <Loading />}
       {users.isError && <LoadError what="users" error={users.error} />}
       {users.data && users.data.length === 0 && (
-        <p className="px-6 pb-6 text-sm text-gray-500">No users yet.</p>
+        <p className="px-4 sm:px-6 pb-6 text-sm text-gray-500">No users yet.</p>
       )}
       {users.data && users.data.length > 0 && (
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead className="text-left text-xs uppercase tracking-wide text-gray-500 bg-gray-50">
               <tr>
-                <th className="px-6 py-2 font-medium">Name</th>
+                <th className="px-4 sm:px-6 py-2 font-medium">Name</th>
                 <th className="px-3 py-2 font-medium">Email</th>
                 <th className="px-3 py-2 font-medium">Role</th>
                 <th className="px-3 py-2 font-medium">Active</th>
@@ -353,7 +353,7 @@ function UsersTable({ sessions }: { sessions: string[] }) {
                 const busy = patch.isPending && patch.variables?.id === u.id
                 return (
                   <tr key={u.id} className="align-top">
-                    <td className="px-6 py-2 text-gray-800">{u.name}</td>
+                    <td className="px-4 sm:px-6 py-2 text-gray-800">{u.name}</td>
                     <td className="px-3 py-2 text-gray-600">
                       {u.email}
                       {errors[u.id] && (
@@ -409,7 +409,7 @@ export function Users() {
   const [revocations, setRevocations] = useState(0)
 
   return (
-    <div className="max-w-5xl mx-auto px-6 py-10">
+    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-10">
       <h1 className="text-2xl font-bold text-gray-900 mb-6">Users and invitations</h1>
       {sessions.isError && (
         <div className="card p-4 mb-6 text-sm text-red-600" role="alert">

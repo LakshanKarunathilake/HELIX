@@ -40,7 +40,7 @@ export function GraphStatsModal({ sessionName, onClose }: Props) {
           <button onClick={onClose} className="text-gray-400 hover:text-gray-600"><X className="w-5 h-5" /></button>
         </div>
 
-        <div className="px-6 py-5 space-y-6 flex-1 overflow-y-auto">
+        <div className="px-6 max-sm:px-4 py-5 space-y-6 flex-1 overflow-y-auto">
           {loading ? (
             <div className="flex items-center gap-2 text-gray-400 text-sm py-10 justify-center">
               <Loader2 className="w-5 h-5 animate-spin" /> Loading…
@@ -53,7 +53,7 @@ export function GraphStatsModal({ sessionName, onClose }: Props) {
           ) : (
             <>
               {/* summary cards */}
-              <div className="grid grid-cols-4 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <Card icon={<Share2 className="w-4 h-4" />} value={`${data.count}`} label="optimisations" />
                 <Card icon={<Database className="w-4 h-4" />} value={fmt(data.totals.nodes)} label="nodes tackled" />
                 <Card icon={<Layers className="w-4 h-4" />} value={fmt(data.totals.edges)} label="edges evaluated" />
@@ -82,9 +82,9 @@ export function GraphStatsModal({ sessionName, onClose }: Props) {
           )}
         </div>
 
-        <div className="px-6 py-4 border-t border-gray-100 flex items-center justify-between gap-3 flex-shrink-0">
+        <div className="px-6 max-sm:px-4 py-4 border-t border-gray-100 flex items-center justify-between gap-3 max-sm:flex-wrap flex-shrink-0">
           <button onClick={onClose} className="btn-secondary text-sm">Close</button>
-          <div className="flex gap-2">
+          <div className="flex gap-2 max-sm:flex-wrap">
             <button className="btn-secondary text-sm" onClick={refresh} disabled={loading}>
               <RefreshCw className="w-4 h-4" /> Refresh
             </button>
@@ -144,7 +144,7 @@ function BarList({ docs }: { docs: { doc: string; query_ms: number; nodes: numbe
     <div className="space-y-1.5">
       {docs.map((d, i) => (
         <div key={i} className="flex items-center gap-2 text-xs">
-          <span className="w-32 truncate font-mono text-gray-600" title={d.doc}>{d.doc}</span>
+          <span className="w-32 max-sm:w-20 truncate font-mono text-gray-600" title={d.doc}>{d.doc}</span>
           <div className="flex-1 h-4 bg-gray-100 rounded overflow-hidden">
             <div className="h-full bg-violet-500 rounded" style={{ width: `${(d.query_ms / max) * 100}%` }} />
           </div>

@@ -94,7 +94,7 @@ function DefinitionTooltip({ definition, onView }: { definition: string; onView?
       </button>
 
       {open && (
-        <div className="absolute bottom-full left-0 mb-2 z-50 w-72 rounded-lg border border-gray-200 bg-white p-3 shadow-lg text-xs text-gray-700 leading-relaxed pointer-events-none">
+        <div className="absolute bottom-full left-0 mb-2 z-50 w-72 max-sm:w-56 rounded-lg border border-gray-200 bg-white p-3 shadow-lg text-xs text-gray-700 leading-relaxed pointer-events-none">
           <p className="font-semibold text-gray-500 mb-1 uppercase tracking-wide text-[10px]">Definition</p>
           {preview}
           <div className="absolute top-full left-3 -translate-y-0 border-4 border-transparent border-t-gray-200" />
@@ -120,7 +120,7 @@ export function CandidateCard({ candidate, rank, selected, onSelect, onPanelOpen
   return (
     <div
       onClick={() => onSelect(candidate.id)}
-      className={`group relative cursor-pointer rounded-xl border-2 p-4 transition-all duration-150 select-none ${
+      className={`group relative cursor-pointer rounded-xl border-2 p-4 max-sm:p-3 transition-all duration-150 select-none ${
         selected
           ? 'border-brand-500 bg-brand-50 shadow-md shadow-brand-100'
           : 'border-gray-200 bg-white hover:border-brand-300 hover:shadow-sm'
@@ -141,8 +141,8 @@ export function CandidateCard({ candidate, rank, selected, onSelect, onPanelOpen
 
         {/* label + id + meta */}
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <p className={`font-semibold truncate ${selected ? 'text-brand-900' : 'text-gray-900'}`}>
+          <div className="flex items-center gap-2 min-w-0 max-sm:flex-wrap max-sm:gap-1">
+            <p className={`font-semibold truncate max-sm:whitespace-normal max-sm:break-words max-sm:min-w-0 ${selected ? 'text-brand-900' : 'text-gray-900'}`}>
               {candidate.label || '(no label)'}
             </p>
             {aiPick && (

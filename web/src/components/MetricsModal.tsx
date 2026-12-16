@@ -62,7 +62,7 @@ export function MetricsModal({ sessionName, onClose }: Props) {
           <button onClick={onClose} className="text-gray-400 hover:text-gray-600"><X className="w-5 h-5" /></button>
         </div>
 
-        <div className="px-6 py-5 space-y-5 flex-1 overflow-y-auto">
+        <div className="px-6 max-sm:px-4 py-5 space-y-5 flex-1 overflow-y-auto">
           {/* toggle */}
           <div className="flex items-center justify-between bg-gray-50 border border-gray-100 rounded-xl px-4 py-3">
             <div>
@@ -129,9 +129,9 @@ export function MetricsModal({ sessionName, onClose }: Props) {
           )}
         </div>
 
-        <div className="px-6 py-4 border-t border-gray-100 flex items-center justify-between gap-3 flex-shrink-0">
+        <div className="px-6 max-sm:px-4 py-4 border-t border-gray-100 flex items-center justify-between gap-3 max-sm:flex-wrap flex-shrink-0">
           <button onClick={onClose} className="btn-secondary text-sm">Close</button>
-          <div className="flex gap-2">
+          <div className="flex gap-2 max-sm:flex-wrap">
             <button className="btn-secondary text-sm" onClick={refresh} disabled={loading}>
               <RefreshCw className="w-4 h-4" /> Refresh
             </button>

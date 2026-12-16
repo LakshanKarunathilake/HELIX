@@ -510,7 +510,7 @@ export function Configure() {
   }
 
   return (
-    <div className="max-w-3xl mx-auto px-6 py-10 space-y-8">
+    <div className="max-w-3xl mx-auto px-4 sm:px-6 py-6 sm:py-10 space-y-8">
       {showMetrics && <MetricsModal sessionName={sessionName!} onClose={() => setShowMetrics(false)} />}
       {showGraphStats && <GraphStatsModal sessionName={sessionName!} onClose={() => setShowGraphStats(false)} />}
       {showAutoModal && existingCfg && (
@@ -524,7 +524,7 @@ export function Configure() {
         />
       )}
       <div>
-        <h1 className="flex items-center gap-3 text-2xl font-bold text-gray-900">
+        <h1 className="flex items-center gap-3 max-sm:flex-wrap text-2xl font-bold text-gray-900 break-words">
           {isEdit ? `Edit — ${sessionName}` : 'New session'}
           {existingCfg?.study_condition && (
             <span
@@ -542,7 +542,7 @@ export function Configure() {
 
       {/* ── section 1: basics ─────────────────────────────────────────── */}
       <Section title="Session details">
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label className="label">Session name</label>
             <input
@@ -568,7 +568,7 @@ export function Configure() {
 
         <div className="border-t border-gray-100 pt-4 mt-2">
           <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">Auto-select</p>
-          <div className="grid grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className="label">
                 Countdown (seconds)
@@ -647,7 +647,7 @@ export function Configure() {
                 </span>
               </span>
             </label>
-            <div className="grid grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div>
                 <label className="label">Provider</label>
                 <select
@@ -787,8 +787,8 @@ export function Configure() {
             Neo4j graph. Leave URI empty to use the server's <code className="bg-gray-100 rounded px-1">neo4j.yaml</code>{' '}
             (local installs only).
           </p>
-          <div className="grid grid-cols-2 gap-3 mt-3">
-            <div className="col-span-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
+            <div className="sm:col-span-2">
               <label className="label">URI</label>
               <input
                 className="input font-mono text-sm"
@@ -812,7 +812,7 @@ export function Configure() {
                 onChange={e => setG({ password: e.target.value })}
               />
             </div>
-            <div className="col-span-2">
+            <div className="sm:col-span-2">
               <label className="label">Database (optional)</label>
               <input
                 className="input"
@@ -823,7 +823,7 @@ export function Configure() {
           </div>
           <details className="mt-3">
             <summary className="text-xs font-semibold text-gray-500 cursor-pointer">Schema</summary>
-            <div className="grid grid-cols-2 gap-3 mt-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-2">
               <div>
                 <label className="label">Node label</label>
                 <input className="input" value={g.node_label} onChange={e => setG({ node_label: e.target.value })} />
@@ -840,7 +840,7 @@ export function Configure() {
                 <label className="label">Relation property</label>
                 <input className="input" value={g.rel_prop} onChange={e => setG({ rel_prop: e.target.value })} />
               </div>
-              <div className="col-span-2">
+              <div className="sm:col-span-2">
                 <label className="label">Name property</label>
                 <input className="input" value={g.name_prop} onChange={e => setG({ name_prop: e.target.value })} />
               </div>
@@ -864,7 +864,7 @@ export function Configure() {
               </div>
             </div>
           </details>
-          <div className="flex items-center gap-3 mt-3">
+          <div className="flex items-center gap-3 mt-3 max-sm:flex-wrap">
             <button
               type="button"
               className="btn-secondary text-xs"
@@ -1041,7 +1041,7 @@ export function Configure() {
       {/* ── section 3: column mapping ─────────────────────────────────── */}
       {(columns.length > 0 || isEdit) && (
         <Section title="Column mapping">
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label">Entity-label column</label>
               <select className="select" value={labelCol} onChange={e => setLabelCol(e.target.value)}>
@@ -1104,7 +1104,7 @@ export function Configure() {
           {contextMsg && <p className="text-xs text-green-700 mt-1">{contextMsg}</p>}
         </div>
         {(contextFolder.trim() || contextZip) && (
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="label">
                 Document ID column in your data
@@ -1168,9 +1168,9 @@ export function Configure() {
           <XCircle className="w-4 h-4 flex-shrink-0" /> {error}
         </div>
       )}
-      <div className="flex justify-between pb-10">
+      <div className="flex justify-between pb-10 max-md:flex-col-reverse max-md:gap-2 max-md:[&_button]:justify-center">
         {isEdit ? (
-          <div className="flex gap-2">
+          <div className="flex gap-2 max-md:flex-col-reverse">
             <button
               className="btn-secondary px-6 py-2.5 text-red-600 border-red-200 hover:bg-red-50"
               onClick={handleDelete}
@@ -1225,7 +1225,7 @@ export function Configure() {
 
 function Section({ title, children, action }: { title: string; children: React.ReactNode; action?: React.ReactNode }) {
   return (
-    <div className="card p-6 space-y-4">
+    <div className="card p-4 sm:p-6 space-y-4">
       <div className="flex items-center justify-between">
         <h2 className="font-semibold text-gray-900">{title}</h2>
         {action}
@@ -1279,8 +1279,8 @@ function KBForm({
         onClick={() => setOpen(v => !v)}
       >
         <span className="text-xs font-bold text-gray-400 uppercase w-5 text-center">#{index + 1}</span>
-        <span className="flex-1 font-medium text-gray-800 text-sm">{kb.name || <span className="text-gray-400 italic">unnamed KB</span>}</span>
-        <span className="text-xs text-gray-400 font-mono truncate max-w-[200px]">{kb.endpoint_url}</span>
+        <span className="flex-1 min-w-0 break-words font-medium text-gray-800 text-sm">{kb.name || <span className="text-gray-400 italic">unnamed KB</span>}</span>
+        <span className="text-xs text-gray-400 font-mono truncate max-w-[200px] max-sm:hidden">{kb.endpoint_url}</span>
         <button
           onClick={e => { e.stopPropagation(); onRemove() }}
           className="p-1 text-gray-400 hover:text-red-500 transition-colors"
@@ -1292,18 +1292,18 @@ function KBForm({
 
       {open && (
         <div className="p-4 space-y-3 bg-white">
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="label">Name (column header)</label>
               <input className="input" value={kb.name} onChange={e => onChange({ name: e.target.value })} placeholder="UMLS" />
             </div>
-            <div className="col-span-2">
+            <div className="sm:col-span-2">
               <label className="label">Endpoint URL</label>
               <input className="input" value={kb.endpoint_url} onChange={e => onChange({ endpoint_url: e.target.value })} />
             </div>
           </div>
 
-          <div className="grid grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div>
               <label className="label">Method</label>
               <select className="select" value={kb.method} onChange={e => onChange({ method: e.target.value as 'GET' | 'POST' })}>
@@ -1329,7 +1329,7 @@ function KBForm({
             <input className="input font-mono text-xs" value={kb.request_template} onChange={e => onChange({ request_template: e.target.value })} />
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             {(['id_field', 'label_field', 'score_field'] as const).map(f => (
               <div key={f}>
                 <label className="label">{f}</label>
@@ -1339,7 +1339,7 @@ function KBForm({
           </div>
 
           {/* search strategy toggles */}
-          <div className="flex items-center gap-6 py-1">
+          <div className="flex items-center gap-6 max-sm:flex-wrap max-sm:gap-x-4 max-sm:gap-y-2 py-1">
             <p className="text-xs font-medium text-gray-500 uppercase tracking-wide">Search strategies</p>
             <label className="flex items-center gap-2 cursor-pointer select-none">
               <input
@@ -1362,7 +1362,7 @@ function KBForm({
           </div>
 
           {/* test */}
-          <div className="flex items-center gap-3 pt-1">
+          <div className="flex items-center gap-3 pt-1 max-sm:flex-wrap">
             <button className="btn-secondary text-xs" onClick={handleTest} disabled={testing}>
               {testing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FlaskConical className="w-3.5 h-3.5" />}
               Test KB

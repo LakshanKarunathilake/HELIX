@@ -488,6 +488,10 @@ export function Annotate() {
     afterSave(rowIdx, target)
   }
 
+  // phone layout: mention and candidates share one scroller, so a new row starts at its top
+  const bodyRef = useRef<HTMLDivElement>(null)
+  useEffect(() => { bodyRef.current?.scrollTo?.({ top: 0 }) }, [rowIdx])
+
   // keyboard shortcuts
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -512,14 +516,14 @@ export function Annotate() {
   )
 
   return (
-    <div className="relative flex flex-col h-[calc(100vh-56px-var(--notice-h,0px))]">
+    <div className="relative flex flex-col h-[calc(100dvh-56px-var(--notice-h,0px))]">
 
       {/* ── DEBUG MODE BANNER ───────────────────────────────────────────────
           Deliberately loud and impossible to miss. Any row saved while this is
           showing is stamped `_debug_gold_shown` and excluded from the study's
           accuracy numbers by eval/analyze_study.py. */}
       {cfg?.debug_show_gold && (
-        <div className="flex-shrink-0 bg-red-600 text-white px-6 py-2.5 border-b-4 border-red-800 animate-pulse">
+        <div className="flex-shrink-0 bg-red-600 text-white px-6 max-md:px-3 py-2.5 border-b-4 border-red-800 animate-pulse">
           <div className="max-w-4xl mx-auto flex items-center gap-3">
             <AlertCircle className="w-5 h-5 flex-shrink-0" />
             <div className="text-sm leading-tight">
@@ -534,10 +538,10 @@ export function Annotate() {
       )}
 
       {/* ── sticky top bar ──────────────────────────────────────────────── */}
-      <div className="bg-white border-b border-gray-200 px-6 py-3 flex-shrink-0">
+      <div className="bg-white border-b border-gray-200 px-6 py-3 max-md:px-3 max-md:py-2 flex-shrink-0">
         <div className="max-w-4xl mx-auto">
-          <div className="flex items-center justify-between mb-2">
-            <div className="flex items-center gap-4">
+          <div className="flex items-center justify-between mb-2 max-md:flex-col max-md:items-stretch max-md:gap-2">
+            <div className="flex items-center gap-4 max-md:flex-wrap max-md:gap-x-3 max-md:gap-y-1">
               {progressLoading || cfgLoading ? (
                 <>
                   <div className="h-4 w-24 bg-gray-200 rounded animate-pulse" />
@@ -574,12 +578,13 @@ export function Annotate() {
                 </>
               )}
             </div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-gray-400">Jump to</span>
+            <div className="flex items-center gap-2 max-md:flex-wrap">
+              <span className="text-xs text-gray-400 max-md:hidden">Jump to</span>
               <input
                 type="number"
                 min={1}
                 max={total}
+                aria-label="Jump to row"
                 value={rowIdx + 1}
                 onChange={e => setRowIdx(Math.max(0, Math.min(total - 1, +e.target.value - 1)))}
                 className="w-16 input text-center py-1 text-xs"
@@ -604,7 +609,7 @@ export function Annotate() {
                 </button>
               )}
               <button className="btn-secondary text-xs py-1" onClick={() => api.exportCSV(sessionName!)}>
-                <Download className="w-3.5 h-3.5" /> CSV
+                <Download className="w-3.5 h-3.5" /> <span className="max-md:sr-only">CSV</span>
               </button>
             </div>
           </div>
@@ -619,7 +624,7 @@ export function Annotate() {
       </div>
 
       {/* ── two-column body ──────────────────────────────────────────────── */}
-      <div className="flex-1 overflow-hidden flex gap-0">
+      <div ref={bodyRef} className="flex-1 overflow-hidden flex gap-0 max-md:flex-col max-md:overflow-y-auto">
         {(cfgLoading || progressLoading) && (
           <div className="absolute inset-0 flex items-center justify-center bg-white/60 z-10 pointer-events-none">
             <Loader2 className="w-8 h-8 animate-spin text-brand-500" />
@@ -627,8 +632,8 @@ export function Annotate() {
         )}
 
         {/* ── LEFT: entity + context (sticky, scrolls independently) ─────── */}
-        <div className="w-[42%] border-r border-gray-200 overflow-y-auto">
-          <div className="px-5 py-5 space-y-4">
+        <div className="w-[42%] border-r border-gray-200 overflow-y-auto max-md:w-full max-md:border-r-0 max-md:overflow-visible">
+          <div className="px-5 py-5 space-y-4 max-md:px-3 max-md:pt-3 max-md:pb-0 max-md:space-y-3">
 
             {/* entity label card */}
             <div className="card p-4">
@@ -636,7 +641,7 @@ export function Annotate() {
                 <div className="h-8 bg-gray-100 rounded animate-pulse w-1/2" />
               ) : (
                 <>
-                  <p className="text-2xl font-bold text-gray-900">{rowData?.label}</p>
+                  <p className="text-2xl max-md:text-xl font-bold text-gray-900 break-words">{rowData?.label}</p>
                   <p className="text-xs text-gray-400 mt-1">
                     label column: <code className="bg-gray-100 rounded px-1">{rowData?.label_column}</code>
                   </p>
@@ -818,12 +823,12 @@ export function Annotate() {
         </div>
 
         {/* ── RIGHT: KB candidates (scrolls independently) ────────────────── */}
-        <div className="flex-1 overflow-y-auto">
-          <div className="px-5 py-5 space-y-4">
+        <div className="flex-1 overflow-y-auto max-md:flex-none max-md:overflow-visible">
+          <div className="px-5 py-5 space-y-4 max-md:px-3 max-md:pt-3 max-md:pb-20">
 
             {/* KB tabs */}
             {cfg && cfg.kbs.length > 1 && (
-              <div className="flex gap-1 border-b border-gray-200">
+              <div className="flex gap-1 border-b border-gray-200 max-md:overflow-x-auto">
                 {cfg.kbs.map((kb, i) => (
                   <button
                     key={kb.name}
@@ -868,7 +873,7 @@ export function Annotate() {
                      : aiLocked ? 'space-y-3 pointer-events-none opacity-60' : 'space-y-3'}
                    aria-disabled={aiLocked || undefined}>
                 {/* selection status + actions */}
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-3 max-sm:flex-wrap">
                   {parseIds(selections[kb.name]).length > 0 ? (
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="flex items-center gap-1 text-sm font-medium text-emerald-700">
@@ -1019,7 +1024,7 @@ export function Annotate() {
                     const r = lk.result
                     if (r.found) return (
                       <div className="border border-emerald-300 bg-emerald-50 rounded-lg px-3 py-2">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 max-sm:flex-wrap">
                           <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
                           <span className="text-sm font-semibold text-emerald-800">{r.label}</span>
                           <code className="text-xs font-mono text-emerald-700">{r.id}</code>
@@ -1042,7 +1047,7 @@ export function Annotate() {
                     )
                     return (
                       <div className="border border-amber-400 bg-amber-50 rounded-lg px-3 py-2">
-                        <div className="flex items-start gap-2">
+                        <div className="flex items-start gap-2 max-sm:flex-wrap">
                           <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
                           <div className="flex-1">
                             <p className="text-sm font-semibold text-amber-800">Not in the index</p>
@@ -1070,8 +1075,8 @@ export function Annotate() {
       </div>
 
       {/* ── sticky footer ────────────────────────────────────────────────── */}
-      <div className="bg-white border-t border-gray-200 px-6 py-3 flex-shrink-0">
-        <div className="flex items-center gap-3">
+      <div className="bg-white border-t border-gray-200 px-6 py-3 max-md:px-3 max-md:pt-2 max-md:pb-[max(0.5rem,env(safe-area-inset-bottom))] flex-shrink-0">
+        <div className="flex items-center gap-3 max-md:flex-col max-md:items-stretch max-md:gap-2">
 
           {/* warning */}
           {warning && (
@@ -1081,13 +1086,13 @@ export function Annotate() {
             </div>
           )}
           {!warning && (
-            <div className="flex-1 text-xs text-gray-400">
+            <div className="flex-1 text-xs text-gray-400 max-md:hidden">
               Tip: <kbd className="bg-gray-100 rounded px-1">→</kbd> Next &nbsp;
               <kbd className="bg-gray-100 rounded px-1">←</kbd> Prev
             </div>
           )}
 
-          <div className="flex items-center gap-2 flex-shrink-0">
+          <div className="flex items-center gap-2 flex-shrink-0 max-md:[&>button]:flex-1 max-md:[&>button]:justify-center max-md:[&>button]:px-2 max-md:[&>button]:gap-1">
             <button className="btn-secondary" onClick={goPrev} disabled={prevTarget(rowIdx) === null}>
               <ChevronLeft className="w-4 h-4" /> {reviewSession ? 'Prev in queue' : 'Prev'}
             </button>
@@ -1197,7 +1202,7 @@ function LLMPickBanner({ llm, label, precomputed }: { llm: LLMRerank; label?: st
   const pct = Math.round((llm.confidence ?? 0) * 100)
   return (
     <div className="bg-violet-50 border border-violet-200 rounded-lg px-3 py-2.5 space-y-1">
-      <div className="flex items-center gap-2 text-sm text-violet-800 font-medium">
+      <div className="flex items-center gap-2 max-sm:flex-wrap text-sm text-violet-800 font-medium">
         <Sparkles className="w-4 h-4 flex-shrink-0" />
         LLM pick: <code className="font-mono text-xs bg-violet-100 rounded px-1">{llm.entity_id}</code>
         {label && <span className="truncate text-violet-900">{label}</span>}
@@ -1224,7 +1229,7 @@ function ReviewBanner({ review, saved }: {
   const sure = review.level === 'sure'
   return (
     <div className="bg-violet-50 border border-violet-200 rounded-lg px-3 py-2.5 space-y-1" data-testid="review-banner">
-      <div className="flex items-center gap-2 text-sm text-violet-800 font-medium">
+      <div className="flex items-center gap-2 max-sm:flex-wrap text-sm text-violet-800 font-medium">
         <Sparkles className="w-4 h-4 flex-shrink-0" />
         AI suggested <code className="font-mono text-xs bg-violet-100 rounded px-1">{review.llm_id}</code>
         {review.label && <span className="truncate text-violet-900">{review.label}</span>}

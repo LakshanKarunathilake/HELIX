@@ -73,7 +73,7 @@ const KEY_NOTICE = 'Your key and password are stored on this server and used onl
 
 function Section({ n, title, children }: { n: number; title: string; children: ReactNode }) {
   return (
-    <div className="card p-6 space-y-4">
+    <div className="card p-4 sm:p-6 space-y-4">
       <h2 className="font-semibold text-gray-900 flex items-center gap-2">
         <span className="w-6 h-6 rounded-full bg-brand-50 text-brand-700 text-xs font-bold flex items-center justify-center">{n}</span>
         {title}
@@ -120,7 +120,7 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
   )
 
   return (
-    <div className="max-w-3xl mx-auto px-6 py-10 space-y-8">
+    <div className="max-w-3xl mx-auto px-4 sm:px-6 py-6 sm:py-10 space-y-8">
       <div>
         <h1 className="text-2xl font-bold text-gray-900">{p.title}</h1>
         <p className="text-gray-500 mt-1 text-sm">
@@ -176,7 +176,7 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
           {fieldError('file')}
         </div>
 
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label className="label" htmlFor="ss-label-col">Label column</label>
             <select id="ss-label-col" className={`select ${bad('labelColumn')}`} value={p.labelCol}
@@ -282,14 +282,14 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
 
       {/* ── 2 Search server ───────────────────────────────────────────── */}
       <Section n={2} title="Your search server">
-        <div className="grid grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
             <label className="label" htmlFor="ss-kb-name">Name</label>
             <input id="ss-kb-name" className={`input ${bad('kbName')}`} placeholder="MeSH" value={kb.name}
                    onChange={e => p.onKb({ name: e.target.value })} aria-invalid={!!errors.fields.kbName} />
             {fieldError('kbName')}
           </div>
-          <div className="col-span-2">
+          <div className="sm:col-span-2">
             <label className="label" htmlFor="ss-kb-url">Address</label>
             <input id="ss-kb-url" className={`input font-mono text-sm ${bad('kbAddress')}`}
                    placeholder="https://kb.example.com/query" value={kb.endpoint_url}
@@ -321,7 +321,7 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
             How your server answers (the defaults match the setup guide)
           </summary>
           <div className="space-y-3 mt-3">
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="label">Method</label>
                 <select className="select" value={kb.method}
@@ -345,7 +345,7 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
               <input className="input font-mono text-xs" value={kb.request_template}
                      onChange={e => p.onKb({ request_template: e.target.value })} />
             </div>
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               {(['id_field', 'label_field', 'score_field'] as const).map(f => (
                 <div key={f}>
                   <label className="label">{f}</label>
@@ -353,7 +353,7 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
                 </div>
               ))}
             </div>
-            <div className="flex items-center gap-6">
+            <div className="flex items-center gap-6 max-sm:flex-wrap max-sm:gap-x-4 max-sm:gap-y-2">
               <label className="flex items-center gap-2 cursor-pointer text-sm text-gray-700">
                 <input type="checkbox" checked={kb.enable_dense ?? true}
                        onChange={e => p.onKb({ enable_dense: e.target.checked })} />
@@ -387,7 +387,7 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
             {fieldError('graphAddress')}
             {testResult(p.tests.graph)}
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="label" htmlFor="ss-graph-user">User</label>
               <input id="ss-graph-user" className={`input ${bad('graphUser')}`} value={g.user}
@@ -407,8 +407,8 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
             <summary className="text-xs font-semibold text-gray-500 cursor-pointer">
               Database and schema (the defaults match the setup guide)
             </summary>
-            <div className="grid grid-cols-2 gap-3 mt-2">
-              <div className="col-span-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-2">
+              <div className="sm:col-span-2">
                 <label className="label">Database (optional)</label>
                 <input className="input" value={g.database ?? ''}
                        onChange={e => p.onGraph({ database: e.target.value || null })} />
@@ -438,7 +438,7 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
           <span className="text-sm text-gray-700">Let a language model pick the best candidate</span>
         </label>
         <div className={`space-y-3 ${p.enableLlm ? '' : 'opacity-40 pointer-events-none'}`}>
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label" htmlFor="ss-llm-provider">Provider</label>
               <select id="ss-llm-provider" className="select" value={p.llmProvider}
@@ -498,7 +498,7 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
           <XCircle className="w-4 h-4 shrink-0" /> {p.testNotice}
         </p>
       )}
-      <div className="flex justify-between items-center pb-10">
+      <div className="flex justify-between items-center pb-10 max-md:flex-col-reverse max-md:items-stretch max-md:gap-2 max-md:[&_button]:justify-center">
         {p.isEdit ? (
           <button
             type="button"
@@ -510,7 +510,7 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
             Delete session
           </button>
         ) : <span />}
-        <div className="flex gap-3">
+        <div className="flex gap-3 max-md:flex-col">
           <button
             type="button"
             className="btn-secondary px-6 py-2.5"

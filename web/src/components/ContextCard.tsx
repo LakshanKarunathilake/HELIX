@@ -1,3 +1,5 @@
+import { useEffect, useRef } from 'react'
+
 // ── ContextCard ───────────────────────────────────────────────────────────────
 
 function highlightSpan(text: string, label: string, span: string | null) {
@@ -23,10 +25,17 @@ function highlightSpan(text: string, label: string, span: string | null) {
 
 export function ContextCard({ text, label, span }: { text: string; label: string; span: string | null }) {
   const segments = highlightSpan(text, label, span)
+  // On a phone the passage scrolls inside its card: bring the mention into view.
+  const box = useRef<HTMLParagraphElement>(null)
+  useEffect(() => {
+    const el = box.current
+    const mark = el?.querySelector('mark')
+    if (el && mark && el.scrollHeight > el.clientHeight) el.scrollTop = Math.max(0, mark.offsetTop - 48)
+  }, [text, label, span])
   return (
     <div className="card p-4 space-y-2">
       <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide">Document context</p>
-      <p className="text-sm text-gray-700 leading-relaxed whitespace-pre-wrap break-words">
+      <p ref={box} className="relative text-sm text-gray-700 leading-relaxed whitespace-pre-wrap break-words max-md:max-h-44 max-md:overflow-y-auto">
         {segments.map((seg, i) =>
           seg.highlight
             ? <mark key={i} className="bg-yellow-200 text-yellow-900 rounded px-0.5">{seg.text}</mark>
