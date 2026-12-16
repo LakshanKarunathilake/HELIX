@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { X, AlertTriangle, CheckCircle2, Loader2, Ban, Zap, Undo2 } from 'lucide-react'
 import * as api from '@/api/client'
 import { CandidateCard } from './CandidateCard'
@@ -10,7 +10,8 @@ interface Props {
   rowIdx: number          // any row of the document to review
   kb: KBConfig            // the KB whose selections we rearrange
   onClose: () => void
-  onChanged?: () => void  // called after any selection change so the parent can refresh
+  /** Called after selections are saved, with the new id per changed row ('' = cleared). */
+  onChanged?: (changes: Record<number, string>) => void
 }
 
 type KBCands = { dense: Candidate[]; lexical: Candidate[] }
@@ -144,7 +145,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
     setSelected(prev => ({ ...prev, [idx]: id }))
     setUndoState(null)   // a manual edit invalidates the auto-match undo snapshot
     await api.saveRow(sessionName, idx, { [kb.name]: id }, '')  // manual/graph → not LLM
-    onChanged?.()
+    onChanged?.({ [idx]: id })
   }, [sessionName, kb.name, onChanged])
 
   // ── one-click: maximise graph connections across the document ─────────────
@@ -166,7 +167,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
           idx: +i, annotations: { [kb.name]: cui }, llm_used: '',
         })))
       }
-      onChanged?.()
+      onChanged?.(Object.fromEntries(changes.map(([i, cui]) => [+i, cui])))
       setUndoState(changes.length ? prevSel : null)
       const kept = r.kept_saved ? ` · ${r.kept_saved} saved annotation(s) kept` : ''
       setOptResult(`Connections ${r.edges_before} → ${r.edges_after} · ${r.changed} selection(s) updated${kept}`)
@@ -186,13 +187,23 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
       await api.saveRowsBatch(sessionName, entries.map(([i, cui]) => ({
         idx: +i, annotations: { [kb.name]: cui }, llm_used: '',
       })))
-      onChanged?.()
+      onChanged?.(undoState)
       setUndoState(null)
       setOptResult(`Auto-match undone · ${entries.length} selection(s) reverted`)
     } catch (e: any) {
       setOptResult(`Undo failed: ${e?.message ?? e}`)
     }
   }, [undoState, sessionName, kb.name, onChanged])
+
+  // Phone layout: the candidates sit below the graph, so bring them into view
+  // when a mention is picked from the list.
+  const candidatesRef = useRef<HTMLDivElement>(null)
+  const revealCandidates = useRef(false)
+  useEffect(() => {
+    if (!revealCandidates.current || activeIdx == null || !cands[activeIdx]) return
+    revealCandidates.current = false
+    if (window.innerWidth < 768) candidatesRef.current?.scrollIntoView({ block: 'start' })
+  }, [activeIdx, cands])
 
   const active = activeIdx != null ? mentions.find(m => m.idx === activeIdx) : null
   const activeCands = activeIdx != null ? cands[activeIdx] : undefined
@@ -263,7 +274,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
                 return (
                   <button
                     key={m.idx}
-                    onClick={() => openMention(m.idx)}
+                    onClick={() => { revealCandidates.current = true; openMention(m.idx) }}
                     className={`w-full text-left rounded-lg px-3 py-2 border transition ${
                       isActive ? 'border-brand-400 bg-brand-50'
                                : 'border-transparent hover:bg-gray-50'
@@ -320,7 +331,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
               )}
 
               {active && (
-                <div className="card p-4 max-md:p-3 space-y-3">
+                <div ref={candidatesRef} className="card p-4 max-md:p-3 space-y-3">
                   <div className="flex items-center gap-2 max-sm:flex-wrap">
                     <p className="text-sm font-semibold text-gray-900">{active.label}</p>
                     <code className="text-xs font-mono text-gray-500">
@@ -354,7 +365,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
               )}
               {!active && (
                 <p className="text-xs text-gray-400">
-                  Click a mention on the left (or a node in the graph) to review and switch its id.
+                  Pick a mention from the list (or a node in the graph) to review and switch its id.
                   Amber-ringed nodes are isolated — not connected to the rest of the document.
                 </p>
               )}

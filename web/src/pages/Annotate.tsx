@@ -366,7 +366,8 @@ export function Annotate() {
   // save the auto-selected annotations and move to the next row.
   // A single setTimeout keyed on `timerActive` — no double-fire, no stale closure.
   useEffect(() => {
-    if (!timerActive || userInteracted || !cfg || !sessionName) return
+    // Paused while Document review is open: it must not save or leave the row mid-correction.
+    if (!timerActive || userInteracted || showDocReview || !cfg || !sessionName) return
     const secs = cfg.auto_select_secs ?? DEFAULT_AUTO_SELECT_SECS
     if (secs === 0) return
     const t = setTimeout(async () => {
@@ -383,7 +384,7 @@ export function Annotate() {
       } catch (_) { /* silent */ }
     }, secs * 1000)
     return () => clearTimeout(t)
-  }, [timerActive, userInteracted])
+  }, [timerActive, userInteracted, showDocReview])
 
   // ── actions ────────────────────────────────────────────────────────────
   const kbNames = cfg?.kbs.map(k => k.name) ?? []
@@ -853,7 +854,7 @@ export function Annotate() {
             <CountdownTimer
               key={rowIdx}
               seconds={cfg.auto_select_secs ?? DEFAULT_AUTO_SELECT_SECS}
-              active={timerActive && !userInteracted}
+              active={timerActive && !userInteracted && !showDocReview}
               onDismiss={() => { setTimerActive(false); setUserInteracted(true) }}
             />
             )}
@@ -1161,7 +1162,22 @@ export function Annotate() {
             rowIdx={rowIdx}
             kb={activeKb}
             onClose={() => setShowDocReview(false)}
-            onChanged={() => {
+            onChanged={changes => {
+              // A correction to the row on screen replaces its local selection,
+              // otherwise Next would save the old id back over it.
+              const id = changes[rowIdx]
+              if (id !== undefined) {
+                const apply = (prev: Record<string, string>) => {
+                  const next = { ...prev }
+                  if (id) next[activeKb.name] = id
+                  else delete next[activeKb.name]
+                  return next
+                }
+                setSelections(apply)
+                setSavedAnnotations(apply)
+                setUserInteracted(true)
+                setTimerActive(false)
+              }
               qc.invalidateQueries({ queryKey: ['progress', sessionName] })
               qc.invalidateQueries({ queryKey: ['row', sessionName, rowIdx] })
             }}
