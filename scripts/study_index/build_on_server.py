@@ -73,14 +73,19 @@ class Encoder:
             p.requires_grad = False
 
     def __call__(self, texts: list[str]) -> np.ndarray:
+        # Batches of similar length, padded only to their longest text: padded tokens are masked,
+        # so the vectors are the same as with padding to MAX_LEN, at a fraction of the work.
+        order = np.argsort([len(t) for t in texts], kind="stable")
         out = []
         for i in range(0, len(texts), self.batch):
-            toks = self.tok.batch_encode_plus(texts[i:i + self.batch], padding="max_length",
-                                              max_length=MAX_LEN, truncation=True,
-                                              return_tensors="pt", add_special_tokens=True)
+            chunk = [texts[j] for j in order[i:i + self.batch]]
+            toks = self.tok(chunk, padding="longest", max_length=MAX_LEN, truncation=True,
+                            return_tensors="pt", add_special_tokens=True)
             with self.torch.inference_mode():
-                out.append(self.model(**toks).last_hidden_state[:, 0, :].numpy())
-        x = np.vstack(out).astype("float32")
+                # base_model: with adapters 1.3 the model itself returns a language-model output
+                out.append(self.model.base_model(**toks).last_hidden_state[:, 0, :].numpy())
+        x = np.empty((len(texts), out[0].shape[1]), dtype="float32")
+        x[order] = np.vstack(out)                      # back into the order the texts came in
         n = np.linalg.norm(x, axis=1, keepdims=True)
         if not np.isfinite(x).all() or (n < 1e-6).any():
             die("encoder produced a non-finite or empty vector")
