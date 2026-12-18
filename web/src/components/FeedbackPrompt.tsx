@@ -61,7 +61,7 @@ export function FeedbackPrompt({ term, options, initial, onSubmit, onCancel }: P
 
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-[520px]">
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-[520px] max-h-[90dvh] overflow-y-auto">
         <div className="px-5 pt-4 pb-3 border-b border-gray-100">
           <p className="flex items-center gap-2 text-xs font-semibold text-gray-400 uppercase tracking-wide">
             <MessageSquareText className="w-3.5 h-3.5" /> Saved · feedback

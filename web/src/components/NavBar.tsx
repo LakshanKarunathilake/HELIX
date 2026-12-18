@@ -16,16 +16,16 @@ export function NavBar() {
   const signedOut = loading || (auth && !user)
   // Signed in, the account block makes the bar too wide for a phone, so below `sm` it
   // is tighter and the links show icons only (their aria-labels keep them named).
-  const sidePadding = user ? 'px-3 sm:px-6' : 'px-6'
+  const sidePadding = user ? 'px-3 sm:px-6' : 'px-4 sm:px-6'
   const itemPadding = user ? 'px-2 py-2 sm:px-3 sm:py-1.5' : 'px-3 py-1.5'
-  const itemText = user ? 'hidden sm:inline' : undefined
+  const itemText = user ? 'hidden sm:inline' : 'max-[359px]:hidden'
 
   return (
     <header className="sticky top-0 z-40 bg-white border-b border-gray-200 shadow-sm">
       <div className={`max-w-7xl mx-auto ${sidePadding} h-14 flex items-center justify-between`}>
         <Link to="/" className="flex items-center gap-2 font-extrabold text-lg tracking-tight">
           <HelixLogo className="w-7 h-7" />
-          <span className="bg-gradient-to-r from-cyan-500 via-blue-600 to-fuchsia-500 bg-clip-text text-transparent">HELIX</span>
+          <span className={`bg-gradient-to-r from-cyan-500 via-blue-600 to-fuchsia-500 bg-clip-text text-transparent ${user ? 'max-[399px]:hidden' : ''}`}>HELIX</span>
         </Link>
         {!signedOut && (
           <nav className="flex items-center gap-1">

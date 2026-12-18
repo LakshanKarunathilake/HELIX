@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Share2 } from 'lucide-react'
 import type { GraphData } from '@/types'
 import { GraphPanel } from './GraphPanel'
@@ -38,6 +38,16 @@ export function FloatingGraphPanel({ data, selectedId, onSelect, title = 'Candid
   const [open, setOpen] = useState(false)
   const [size, setSize] = useState(loadSize)
   const drag = useRef<{ x: number; y: number; w: number; h: number } | null>(null)
+  // A saved desktop size must still fit a narrow screen (1rem margin each side).
+  const [vw, setVw] = useState(() => window.innerWidth)
+  useEffect(() => {
+    const onResize = () => setVw(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+  const phone = vw < 640
+  const width = phone ? Math.min(size.w, vw - 32) : size.w
+  const height = phone ? Math.min(size.h, 280) : size.h
 
   const onPointerMove = useCallback((e: PointerEvent) => {
     if (!drag.current) return
@@ -69,17 +79,17 @@ export function FloatingGraphPanel({ data, selectedId, onSelect, title = 'Candid
   if (!data?.enabled) return null
 
   return (
-    <div className="fixed bottom-[calc(5rem+var(--notice-h,0px))] right-6 z-40">
+    <div className="fixed bottom-[calc(5rem+var(--notice-h,0px))] right-6 max-sm:right-4 max-md:bottom-[calc(4.5rem+var(--notice-h,0px))] z-40">
       {open ? (
         <div
           className="relative rounded-xl shadow-2xl ring-1 ring-black/5 bg-white"
-          style={{ width: size.w }}
+          style={{ width }}
         >
           {/* resize grip (top-left) */}
           <div
             onPointerDown={startDrag}
             title="Drag to resize"
-            className="absolute -top-1 -left-1 w-4 h-4 cursor-nwse-resize z-10"
+            className="absolute -top-1 -left-1 w-4 h-4 cursor-nwse-resize z-10 max-sm:hidden"
             style={{
               borderTop: '2px solid #a78bfa',
               borderLeft: '2px solid #a78bfa',
@@ -91,15 +101,15 @@ export function FloatingGraphPanel({ data, selectedId, onSelect, title = 'Candid
               fallback leaves size.h + 90 as the only limit. */}
           <div
             className="overflow-y-auto"
-            style={{ maxHeight: `min(${size.h + 90}px, calc(100vh - 5.5rem - var(--notice-h, -100000px)))` }}
+            style={{ maxHeight: `min(${height + 90}px, calc(100vh - 5.5rem - var(--notice-h, -100000px)))` }}
           >
             <GraphPanel
               data={data}
               selectedId={selectedId}
               onSelect={onSelect}
               title={title}
-              width={size.w - CARD_PAD}
-              height={size.h}
+              width={width - CARD_PAD}
+              height={height}
               onCollapse={() => { setOpen(false); onOpenChange?.(false) }}
             />
           </div>

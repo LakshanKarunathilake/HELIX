@@ -31,8 +31,8 @@ export function Login() {
   }
 
   return (
-    <div className="max-w-sm mx-auto px-6 py-24">
-      <div className="card p-8 flex flex-col items-center gap-5 text-center">
+    <div className="max-w-sm mx-auto px-4 py-12 sm:px-6 sm:py-24">
+      <div className="card p-6 sm:p-8 flex flex-col items-center gap-5 text-center">
         <HelixLogo className="w-14 h-14" />
         <div>
           <h1 className="text-2xl font-bold w-fit mx-auto bg-gradient-to-r from-cyan-500 via-blue-600 to-fuchsia-500 bg-clip-text text-transparent">

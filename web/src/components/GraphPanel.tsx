@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { Share2, AlertCircle, Minus, Download, Image as ImageIcon, FileCode, Loader2 } from 'lucide-react'
 import type { GraphData } from '@/types'
 
@@ -18,6 +18,9 @@ interface Props {
   // for the "expand candidates" export option: fetch a fuller graph (all candidates + edges)
   onExpandCandidates?: () => Promise<{ data: GraphData; suggestionIds?: Set<string> }>
 }
+
+/** How far (CSS px) from a node's centre a finger tap still counts as that node. */
+const TAP_RADIUS = 24
 
 interface Placed { id: string; name: string; x: number; y: number; cand: boolean; isolated?: boolean; degree?: number; r: number }
 
@@ -142,8 +145,26 @@ function svgToPng(svg: string, w: number, h: number, scale: number): Promise<Blo
  */
 export function GraphPanel({ data, selectedId, onSelect, title = 'Graph neighborhood', width = 356, height = 300, onCollapse, suggestionIds, isolatedIds, downloadable, onExpandCandidates }: Props) {
   const [hover, setHover] = useState<string | null>(null)
+  const svgRef = useRef<SVGSVGElement>(null)
 
-  const W = width
+  // Touch has no hover, so the first tap on a node inspects it and the second selects it.
+  const touch = useRef(false)
+  const [armed, setArmed] = useState<string | null>(null)
+  useEffect(() => { setArmed(null) }, [data, selectedId])
+
+  // On a phone, lay the graph out at the width it is shown at instead of scaling it down.
+  const [card, setCard] = useState<HTMLDivElement | null>(null)
+  const [avail, setAvail] = useState<number | null>(null)
+  useLayoutEffect(() => {
+    if (!card) return
+    const measure = () => setAvail(window.innerWidth < 768 ? card.clientWidth - 24 : null)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(card)
+    return () => observer.disconnect()
+  }, [card])
+
+  const W = avail != null && avail > 0 ? Math.min(width, avail) : width
   const H = height
   const cx = W / 2
   const cy = H / 2
@@ -226,7 +247,6 @@ export function GraphPanel({ data, selectedId, onSelect, title = 'Graph neighbor
   }
 
   // ── exact-preview export: serialise the LIVE svg node, exactly as shown ──────
-  const svgRef = useRef<SVGSVGElement>(null)
   const exportExact = async (fmt: 'svg' | 'png') => {
     const src = svgRef.current
     if (!src) return
@@ -265,11 +285,32 @@ export function GraphPanel({ data, selectedId, onSelect, title = 'Graph neighbor
     }
   }
 
+  // Nodes are too small to hit with a finger: a tap goes to the nearest one.
+  const onTap = (e: MouseEvent<SVGSVGElement>) => {
+    const m = e.currentTarget.getScreenCTM()
+    if (!touch.current || !m) return
+    let nearest: Placed | null = null
+    let best = TAP_RADIUS
+    for (const p of Object.values(placed)) {
+      const d = Math.hypot(m.a * p.x + m.e - e.clientX, m.d * p.y + m.f - e.clientY)
+      if (d <= best) { best = d; nearest = p }
+    }
+    if (nearest && nearest.id === armed) {
+      setArmed(null)
+      if (nearest.cand) onSelect?.(nearest.id)
+      return
+    }
+    setArmed(nearest?.id ?? null)
+    setHover(nearest?.id ?? null)
+  }
+
   return (
-    <div className="card p-3">
+    <div ref={setCard} className="card p-3">
       <Header title={title} count={data.edges.length} nodes={data.nodes.length} onCollapse={onCollapse}
               action={downloadable ? <GraphExportMenu onExport={doExport} onExportExact={exportExact} canExpand={!!onExpandCandidates} /> : undefined} />
       <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} width="100%" height={H} className="mt-1"
+           onPointerDown={e => { touch.current = e.pointerType === 'touch' }}
+           onClick={onTap}
            onMouseLeave={() => setHover(null)}>
         {/* edges — light by default; a focused node's edges are highlighted */}
         {data.edges.map((e, i) => {
@@ -301,7 +342,7 @@ export function GraphPanel({ data, selectedId, onSelect, title = 'Graph neighbor
           return (
             <g key={p.id}
                onMouseEnter={() => setHover(p.id)}
-               onClick={() => p.cand && onSelect?.(p.id)}
+               onClick={() => { if (!touch.current && p.cand) onSelect?.(p.id) }}
                style={{ cursor: p.cand && onSelect ? 'pointer' : 'default' }}>
               <circle cx={p.x} cy={p.y} r={isFocus ? p.r + 2 * scale : p.r}
                       fill={fillFor(p)}
@@ -331,10 +372,16 @@ export function GraphPanel({ data, selectedId, onSelect, title = 'Graph neighbor
                 <span className="text-gray-400">· {placed[focus].degree} {placed[focus].degree === 1 ? 'link' : 'links'}</span>
               )}
               {isIsolated(placed[focus]) && <span className="text-amber-600">· isolated</span>}
+              {armed === focus && placed[focus].cand && onSelect && (
+                <span className="text-brand-600">· tap again to select</span>
+              )}
             </p>
           </div>
         ) : (
-          <p className="text-[11px] text-gray-300">Hover a node to inspect · click to select</p>
+          <p className="text-[11px] text-gray-300">
+            <span className="[@media(pointer:coarse)]:hidden">Hover a node to inspect · click to select</span>
+            <span className="hidden [@media(pointer:coarse)]:inline">Tap a node to inspect · tap again to select</span>
+          </p>
         )}
       </div>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-gray-400 mt-1">

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { X, AlertTriangle, CheckCircle2, Loader2, Ban, Zap, Undo2 } from 'lucide-react'
 import * as api from '@/api/client'
 import { CandidateCard } from './CandidateCard'
@@ -10,7 +10,8 @@ interface Props {
   rowIdx: number          // any row of the document to review
   kb: KBConfig            // the KB whose selections we rearrange
   onClose: () => void
-  onChanged?: () => void  // called after any selection change so the parent can refresh
+  /** Called after selections are saved, with the new id per changed row ('' = cleared). */
+  onChanged?: (changes: Record<number, string>) => void
 }
 
 type KBCands = { dense: Candidate[]; lexical: Candidate[] }
@@ -144,7 +145,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
     setSelected(prev => ({ ...prev, [idx]: id }))
     setUndoState(null)   // a manual edit invalidates the auto-match undo snapshot
     await api.saveRow(sessionName, idx, { [kb.name]: id }, '')  // manual/graph → not LLM
-    onChanged?.()
+    onChanged?.({ [idx]: id })
   }, [sessionName, kb.name, onChanged])
 
   // ── one-click: maximise graph connections across the document ─────────────
@@ -166,7 +167,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
           idx: +i, annotations: { [kb.name]: cui }, llm_used: '',
         })))
       }
-      onChanged?.()
+      onChanged?.(Object.fromEntries(changes.map(([i, cui]) => [+i, cui])))
       setUndoState(changes.length ? prevSel : null)
       const kept = r.kept_saved ? ` · ${r.kept_saved} saved annotation(s) kept` : ''
       setOptResult(`Connections ${r.edges_before} → ${r.edges_after} · ${r.changed} selection(s) updated${kept}`)
@@ -186,7 +187,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
       await api.saveRowsBatch(sessionName, entries.map(([i, cui]) => ({
         idx: +i, annotations: { [kb.name]: cui }, llm_used: '',
       })))
-      onChanged?.()
+      onChanged?.(undoState)
       setUndoState(null)
       setOptResult(`Auto-match undone · ${entries.length} selection(s) reverted`)
     } catch (e: any) {
@@ -194,19 +195,29 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
     }
   }, [undoState, sessionName, kb.name, onChanged])
 
+  // Phone layout: the candidates sit below the graph, so bring them into view
+  // when a mention is picked from the list.
+  const candidatesRef = useRef<HTMLDivElement>(null)
+  const revealCandidates = useRef(false)
+  useEffect(() => {
+    if (!revealCandidates.current || activeIdx == null || !cands[activeIdx]) return
+    revealCandidates.current = false
+    if (window.innerWidth < 768) candidatesRef.current?.scrollIntoView({ block: 'start' })
+  }, [activeIdx, cands])
+
   const active = activeIdx != null ? mentions.find(m => m.idx === activeIdx) : null
   const activeCands = activeIdx != null ? cands[activeIdx] : undefined
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-6">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-6xl h-[85vh] flex flex-col overflow-hidden">
+    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-6 max-md:p-2">
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-6xl h-[85vh] max-md:h-[94dvh] flex flex-col overflow-hidden">
         {/* header */}
-        <div className="flex items-center gap-3 px-5 py-3 border-b border-gray-200">
+        <div className="relative flex items-center gap-3 px-5 py-3 border-b border-gray-200 max-md:flex-wrap max-md:gap-2 max-md:px-3 max-md:pr-11">
           <div>
             <p className="text-sm font-semibold text-gray-900">Document review</p>
             <p className="text-xs text-gray-400 font-mono">{docId}</p>
           </div>
-          <div className="ml-4 flex items-center gap-3 text-xs">
+          <div className="ml-4 max-md:ml-0 flex items-center gap-3 max-md:flex-wrap max-md:gap-2 text-xs">
             <span className="text-gray-500">{mentions.length} mentions</span>
             {isolatedCount > 0 ? (
               <span className="flex items-center gap-1 text-amber-700 bg-amber-50 border border-amber-200 rounded-full px-2 py-0.5">
@@ -223,7 +234,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
               {optResult}
             </span>
           )}
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto max-md:ml-0 flex items-center gap-2 max-md:flex-wrap">
             {undoState && !optimizing && (
               <button
                 onClick={undoAutoMatch}
@@ -244,7 +255,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
                 : <><Zap className="w-3.5 h-3.5" /> Auto-match (maximise connections)</>}
             </button>
           </div>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-700">
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-700 max-md:absolute max-md:top-2 max-md:right-2 max-md:p-2">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -254,16 +265,16 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
             <Loader2 className="w-5 h-5 animate-spin" /> Loading document…
           </div>
         ) : (
-          <div className="flex-1 flex overflow-hidden">
+          <div className="flex-1 flex overflow-hidden max-md:flex-col">
             {/* left: mention list */}
-            <div className="w-[42%] border-r border-gray-200 overflow-y-auto p-3 space-y-1">
+            <div className="w-[42%] border-r border-gray-200 overflow-y-auto p-3 space-y-1 max-md:w-full max-md:max-h-[28%] max-md:border-r-0 max-md:border-b max-md:p-2">
               {mentions.map(m => {
                 const st = statusOf(m.idx)
                 const isActive = m.idx === activeIdx
                 return (
                   <button
                     key={m.idx}
-                    onClick={() => openMention(m.idx)}
+                    onClick={() => { revealCandidates.current = true; openMention(m.idx) }}
                     className={`w-full text-left rounded-lg px-3 py-2 border transition ${
                       isActive ? 'border-brand-400 bg-brand-50'
                                : 'border-transparent hover:bg-gray-50'
@@ -282,7 +293,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
             </div>
 
             {/* right: graph + candidate switcher */}
-            <div className="flex-1 overflow-y-auto p-4 space-y-4">
+            <div className="flex-1 overflow-y-auto p-4 max-md:p-3 space-y-4">
               {/* candidate-overlay toggle (off by default) */}
               <label className="flex items-center gap-2 text-xs text-gray-600 cursor-pointer">
                 <input
@@ -320,8 +331,8 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
               )}
 
               {active && (
-                <div className="card p-4 space-y-3">
-                  <div className="flex items-center gap-2">
+                <div ref={candidatesRef} className="card p-4 max-md:p-3 space-y-3">
+                  <div className="flex items-center gap-2 max-sm:flex-wrap">
                     <p className="text-sm font-semibold text-gray-900">{active.label}</p>
                     <code className="text-xs font-mono text-gray-500">
                       current: {selected[active.idx] || '—'}
@@ -354,7 +365,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
               )}
               {!active && (
                 <p className="text-xs text-gray-400">
-                  Click a mention on the left (or a node in the graph) to review and switch its id.
+                  Pick a mention from the list (or a node in the graph) to review and switch its id.
                   Amber-ringed nodes are isolated — not connected to the rest of the document.
                 </p>
               )}

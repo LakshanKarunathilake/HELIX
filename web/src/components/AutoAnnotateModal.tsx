@@ -180,7 +180,7 @@ export function AutoAnnotateModal({ sessionName, cfg, onClose, onComplete }: Pro
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-[600px] flex flex-col max-h-[90vh]">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-gray-100 flex-shrink-0">
+        <div className="flex items-center justify-between px-6 max-sm:px-4 py-4 border-b border-gray-100 flex-shrink-0">
           <div>
             <h2 className="font-semibold text-gray-900">Auto-annotate</h2>
             <p className="text-xs text-gray-400 mt-0.5">{sessionName}</p>
@@ -190,7 +190,7 @@ export function AutoAnnotateModal({ sessionName, cfg, onClose, onComplete }: Pro
           </button>
         </div>
 
-        <div className="px-6 py-5 space-y-4 flex-1 overflow-y-auto">
+        <div className="px-6 max-sm:px-4 py-5 space-y-4 flex-1 overflow-y-auto">
           {/* current saved status of the session */}
           <div className="bg-gray-50 border border-gray-100 rounded-xl px-4 py-3">
             <div className="flex items-center justify-between text-sm mb-1.5">
@@ -267,7 +267,7 @@ export function AutoAnnotateModal({ sessionName, cfg, onClose, onComplete }: Pro
           )}
         </div>
 
-        <div className="px-6 py-4 border-t border-gray-100 flex justify-between flex-shrink-0">
+        <div className="px-6 max-sm:px-4 py-4 border-t border-gray-100 flex justify-between flex-shrink-0">
           <button onClick={onClose} disabled={active !== 'none'} className="btn-secondary text-sm disabled:opacity-40">Close</button>
           <button className="btn-secondary text-sm" onClick={() => api.exportCSV(sessionName)} title="Export the current annotations">
             <Download className="w-4 h-4" /> Export final
@@ -321,7 +321,7 @@ function StepCard(p: {
           <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
             <div className={`h-full ${bar} rounded-full transition-all`} style={{ width: `${p.pctVal}%` }} />
           </div>
-          <div className="flex gap-4 mt-2 text-[11px] text-gray-500">
+          <div className="flex gap-4 max-sm:flex-wrap max-sm:gap-x-3 max-sm:gap-y-1 mt-2 text-[11px] text-gray-500">
             {p.stats.map(([k, v]) => <span key={k}>{k}: <b className="text-gray-700">{v}</b></span>)}
           </div>
           {p.currentLabel && <p className="text-[11px] text-gray-400 mt-1 truncate">{p.currentLabel}</p>}

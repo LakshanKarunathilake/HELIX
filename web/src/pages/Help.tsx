@@ -133,11 +133,11 @@ export function Help() {
   if (!Object.prototype.hasOwnProperty.call(GUIDES, guide)) return <Navigate to="/" replace />
   const { source } = GUIDES[guide as GuideKey]
   return (
-    <div className="max-w-3xl mx-auto px-6 py-10">
+    <div className="max-w-3xl mx-auto px-4 sm:px-6 py-6 sm:py-10">
       <Link to="/" className="inline-flex items-center gap-1 text-sm text-gray-500 hover:text-gray-800 mb-4">
         <ArrowLeft className="w-4 h-4" /> Back
       </Link>
-      <article className="card p-8">
+      <article className="card p-5 sm:p-8 break-words">
         {splitTables(source).map((b, i) => (
           <Fragment key={i}>
             {b.kind === 'table'
