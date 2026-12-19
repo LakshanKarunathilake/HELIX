@@ -43,7 +43,7 @@ from eltool import feedback as fb
 from eltool.provenance import classify_method
 from eltool.review import review_payload
 from eltool.hosting import auth_enabled, check_neo4j_uri, check_outbound_url, cors_origins, hosted_mode
-from eltool import decisions, invites, limits, selfservice, userdb
+from eltool import decisions, invites, limits, same_word, selfservice, userdb
 from eltool.auth import (annotator_access, auth_gate, creator_access, csrf_gate, current_user,
                          require_admin, session_access, session_owner_access)
 from api import auth_routes, review_routes
@@ -62,7 +62,7 @@ from eltool.session import (
     reflection_path, session_config_path, session_dir,
 )
 from eltool.store import (
-    ANNOTATOR_COL, CONFIDENCE_COL, HINT_COL, LLM_COL, MAX_CELL_CHARS, ROUTE_COL, copy_csv,
+    ANNOTATOR_COL, CONFIDENCE_COL, FILLED_FROM_COL, HINT_COL, LLM_COL, MAX_CELL_CHARS, ROUTE_COL, copy_csv,
     detect_delimiter, find_resume_index, init_output, load_input, load_output, next_revision,
     save_output, spreadsheet_safe_cell, write_feedback, write_row,
 )
@@ -1068,7 +1068,8 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
     df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
     if idx < 0 or idx >= len(df):
         raise HTTPException(404, "Row index out of range")
-    out_df = load_output(_out(name, user), df, [k.name for k in cfg.kbs])
+    out_df = load_output(_out(name, user), df, [k.name for k in cfg.kbs],
+                         same_word=_same_word_on(cfg))
     row = df.iloc[idx].fillna("").to_dict()
 
     context_text: str | None = None
@@ -1189,7 +1190,7 @@ def save_rows_batch(name: str, req: BatchAnnotateRequest, user=Depends(annotator
             _check_annotations(u.annotations, kb_names)
     with _WRITE_LOCK, metrics.timer("write.batch", name, rows=len(req.updates)), \
             _decision_log(user) as tx:
-        out_df = init_output(out_path, df, kb_names, who)
+        out_df = init_output(out_path, df, kb_names, who, same_word=_same_word_on(cfg))
         for u in req.updates:
             if u.idx < 0 or u.idx >= n or _ai_accepted(cfg, out_df, u.idx):
                 continue
@@ -1226,6 +1227,19 @@ class AnnotateRequest(BaseModel):
     # as a human decision. The flag can only lower trust (a human save that claims
     # to be a script is merely left out of agreement), so the client may set it.
     auto: bool = False
+    # Annotation flow v2. fill_same_word: copy this pick to the other mentions of
+    # the same word in the document (the server decides which rows may be written).
+    # split: a person's save of a filled row even when the value is unchanged.
+    # preselected_id / ai_status_shown: what the screen showed (Task 4).
+    fill_same_word: bool = False
+    split: bool = False
+    preselected_id: Cell | None = None
+    ai_status_shown: str | None = None
+
+
+def _same_word_on(cfg) -> bool:
+    """Same-word filling is available: setting not off and a document column exists."""
+    return cfg.same_word_fill != "off" and bool(cfg.doc_id_col)
 
 
 def _records_llm(cfg) -> bool:
@@ -1293,9 +1307,16 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
     with _WRITE_LOCK, _decision_log(user) as tx:   # atomic read-modify-write
         out_df = init_output(out_path, df, [k.name for k in cfg.kbs], who,
                              provenance=_records_provenance(cfg),
-                             feedback=cfg.collect_feedback, llm=_records_llm(cfg))
+                             feedback=cfg.collect_feedback, llm=_records_llm(cfg),
+                             same_word=_same_word_on(cfg))
         if _ai_accepted(cfg, out_df, idx):
             raise HTTPException(409, AI_ACCEPTED_MSG)
+        filled_col = FILLED_FROM_COL in out_df.columns
+        was_filled = filled_col and bool(str(out_df.at[idx, FILLED_FROM_COL] or "").strip())
+        if was_filled and not req.split and all(
+                str(out_df.at[idx, kb] or "").strip() == str(val or "").strip()
+                for kb, val in req.annotations.items() if kb in out_df.columns):
+            return {"ok": True, "filled": [], "unchanged": True}   # a fill stands: no write, no log
         if cfg.review_mode and provenance:
             # Mode C: the pre-annotation pass wrote these; the human's first save
             # must not replace them with the client's (usually empty) values.
@@ -1315,7 +1336,29 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
                    revision=next_revision(out_df, idx, provenance))
         write_row(out_path, out_df, idx, who, req.annotations,
                   llm_used=req.llm_used, provenance=provenance, panels=panels)
-    return {"ok": True}
+        if was_filled:
+            out_df.at[idx, FILLED_FROM_COL] = ""    # a person decided this row now
+        filled: list[int] = []
+        if req.fill_same_word and _same_word_on(cfg) and len(cfg.kbs) == 1:
+            kb = cfg.kbs[0].name
+            head_map = same_word.heads(df, cfg.doc_id_col, cfg.label_column)
+            if head_map.get(idx) == idx and str(out_df.at[idx, kb] or "").strip():
+                value = str(out_df.at[idx, kb])
+                filled = same_word.fill_targets(
+                    out_df, same_word.repeats(head_map, idx), kb)
+                for r in filled:
+                    if tx:
+                        before = _layer_values(out_df, r, [kb])
+                        tx.add(name, r, user.id, "auto_annotate", "batch",
+                               {kb: value}, before, method="same_word")
+                    out_df.at[r, kb] = value
+                    out_df.at[r, FILLED_FROM_COL] = str(idx)
+                    out_df.at[r, ANNOTATOR_COL] = who
+                    if "_condition" in out_df.columns and cfg.study_condition:
+                        out_df.at[r, "_condition"] = cfg.study_condition
+        if was_filled or filled:
+            save_output(out_path, out_df)           # one write for the clear and all fills
+    return {"ok": True, "filled": filled}
 
 
 # ── per-decision feedback (Annotation Guide Sec. 8) ─────────────────────────────
