@@ -299,3 +299,69 @@ def test_load_fills_columns_missing_from_some_sessions(tmp_path, monkeypatch):
 
     assert kb == "umls"
     assert list(df["_hint"]) == ["name_match", ""]
+
+
+# ── same-word fills are counted apart from decisions ─────────────────────────
+
+def _filled(uid, gold, pred, head="0"):
+    r = row(uid, "C3", gold=gold, pred=pred, top1="", method="", ms="", rank="")
+    r["_filled_from"] = head
+    return r
+
+
+def _person(uid, gold, pred, top1="X", **extra):
+    r = row(uid, "C3", gold=gold, pred=pred, top1=top1)
+    r["_filled_from"] = ""
+    r.update(extra)
+    return r
+
+
+def test_filled_rows_are_left_out_of_every_decision_metric():
+    df = pd.DataFrame([
+        _person("m1", "D1", "D1"), _person("m2", "D2", "D9", _method="manual"),
+        _filled("m3", "D1", "D1"), _filled("m4", "D2", "D9"),
+    ])
+
+    s = summarise(df, kb_col="umls")["C3"]
+
+    assert s["n"] == 2
+    assert s["filled"] == 2
+    assert s["filled_acc1"] == pytest.approx(50.0)
+    assert s["human_acc1"] == pytest.approx(50.0)
+    assert s["methods"] == {"user_confirm": 1, "manual": 1}
+
+
+def test_without_filled_column_filled_is_zero_and_numbers_are_unchanged():
+    df = pd.DataFrame([row("m1", "C2", gold="C1", pred="C1", top1="C1"),
+                       row("m2", "C2", gold="C2", pred="C2", top1="C9")])
+
+    s = summarise(df, kb_col="umls")["C2"]
+
+    assert s["n"] == 2 and s["filled"] == 0 and s["filled_acc1"] is None
+    assert s["baseline_acc1"] == pytest.approx(50.0)
+    assert s["suggestion_accepted"] is None
+
+
+def test_suggestion_accepted_is_the_share_of_decisions_equal_to_the_suggestion():
+    df = pd.DataFrame([
+        _person("m1", "D1", "D1", _suggested_id="D1"),
+        _person("m2", "D2", "D2", _suggested_id="D7"),
+    ])
+
+    assert summarise(df, kb_col="umls")["C3"]["suggestion_accepted"] == pytest.approx(50.0)
+
+
+def test_suggestion_accepted_is_none_when_no_suggestion_was_recorded():
+    df = pd.DataFrame([_person("m1", "D1", "D1", _suggested_id="")])
+
+    assert summarise(df, kb_col="umls")["C3"]["suggestion_accepted"] is None
+
+
+def test_a_condition_with_only_filled_rows_still_gets_an_entry():
+    df = pd.DataFrame([_filled("m1", "D1", "D1"), _filled("m2", "D2", "D9")])
+
+    s = summarise(df, kb_col="umls")["C3"]
+
+    assert s["n"] == 0 and s["filled"] == 2
+    assert s["filled_acc1"] == pytest.approx(50.0)
+    assert s["human_acc1"] is None and s["methods"] == {}

@@ -61,6 +61,22 @@ def summarise(df: pd.DataFrame, kb_col: str) -> dict[str, dict]:
     excluded = done[dirty].groupby("_condition").size().to_dict()
     done = done[~dirty]
 
+    # Same-word fills copy a person's pick to repeats of the same word. They are
+    # not decisions, so they stay out of every decision metric and are counted
+    # on their own ("filled", "filled_acc1").
+    if "_filled_from" in done.columns:
+        is_fill = done["_filled_from"].astype(str).str.strip() != ""
+    else:
+        is_fill = pd.Series(False, index=done.index)
+    fills = done[is_fill]
+    done = done[~is_fill]
+    fill_stats: dict[str, dict] = {}
+    for cond, f in fills.groupby("_condition", sort=True):
+        hits = [_hit(r[kb_col], r["gold_cui"]) for _, r in f.iterrows()]
+        fill_stats[str(cond)] = {"filled": len(f),
+                                 "filled_acc1": 100.0 * sum(hits) / len(f)}
+    no_fills = {"filled": 0, "filled_acc1": None}
+
     for cond, g in done.groupby("_condition", sort=True):
         secs = pd.to_numeric(g["_elapsed_ms"], errors="coerce").dropna() / 1000.0
         ranks = pd.to_numeric(g["_selected_rank"], errors="coerce").dropna()
@@ -85,11 +101,34 @@ def summarise(df: pd.DataFrame, kb_col: str) -> dict[str, dict]:
             "revisit_rate": float((revs > 0).mean() * 100) if len(revs) else 0.0,
             "methods": dict(Counter(g["_method"].fillna(""))),
             "excluded_debug": int(excluded.get(cond, 0)),
+            "suggestion_accepted": _suggestion_accepted(g, kb_col),
+            **fill_stats.get(str(cond), no_fills),
             **_feedback_summary(g, human),
         }
     for cond, n in excluded.items():                 # conditions with ONLY dirty rows
         out.setdefault(str(cond), {"n": 0, "excluded_debug": int(n)})
+    for cond, st in fill_stats.items():              # conditions with ONLY filled rows
+        e = out.setdefault(cond, {
+            "n": 0, "baseline_acc1": None, "human_acc1": None, "delta": None,
+            "rescued": 0, "broken": 0, "median_secs": None, "mean_secs": None,
+            "total_mins": None, "mean_rank": None, "revisit_rate": 0.0,
+            "methods": {}, "excluded_debug": int(excluded.get(cond, 0)),
+            "suggestion_accepted": None,
+        })
+        e.update(st)
     return out
+
+
+def _suggestion_accepted(g: pd.DataFrame, kb_col: str) -> float | None:
+    """Share of decision rows whose value equals a non-empty ``_suggested_id``;
+    None when the column is absent or no row has a suggestion."""
+    if "_suggested_id" not in g.columns:
+        return None
+    sug = g["_suggested_id"].astype(str).str.strip()
+    if not (sug != "").any():
+        return None
+    ok = sum(bool(s) and str(v).strip() == s for v, s in zip(g[kb_col], sug))
+    return 100.0 * ok / len(g)
 
 
 def _feedback_summary(g: pd.DataFrame, human: list[bool]) -> dict:
