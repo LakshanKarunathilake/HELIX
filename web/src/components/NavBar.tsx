@@ -1,7 +1,8 @@
-import { Link, useLocation } from 'react-router-dom'
+import { Link, matchPath, useLocation } from 'react-router-dom'
 import { Link2, LogOut, Settings, Users } from 'lucide-react'
 import { HelixLogo } from './HelixLogo'
 import { useAuth } from '@/hooks/useAuth'
+import { ViewSwitchLink } from './v2/ViewSwitchLink'
 
 export function NavBar() {
   const { pathname } = useLocation()
@@ -12,6 +13,7 @@ export function NavBar() {
     // Accounts only exist when auth is on; `isAdmin` alone is also true with auth off.
     ...(auth && isAdmin ? [{ to: '/admin/users', label: 'Users', icon: Users }] : []),
   ]
+  const annotating = matchPath('/annotate/:sessionName', pathname)?.params.sessionName
   // Links and account block wait for the auth check and, with auth on, for a signed-in user.
   const signedOut = loading || (auth && !user)
   // Signed in, the account block makes the bar too wide for a phone, so below `sm` it
@@ -44,6 +46,7 @@ export function NavBar() {
                 <span className={itemText}>{label}</span>
               </Link>
             ))}
+            {annotating && <ViewSwitchLink sessionName={decodeURIComponent(annotating)} />}
             {user && (
               <div className="flex items-center gap-1 ml-1 pl-2 sm:gap-2 sm:ml-3 sm:pl-3 border-l border-gray-200">
                 <span className="hidden sm:inline text-sm font-medium text-gray-700">{user.name}</span>
