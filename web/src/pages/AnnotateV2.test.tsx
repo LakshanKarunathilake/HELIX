@@ -424,6 +424,39 @@ describe('AnnotateV2', () => {
     expect(vi.mocked(api.saveRow).mock.calls[0][5]).toEqual({ fill_same_word: false })
   })
 
+  it('a failed step after saving never saves again; Try again moves on', async () => {
+    fx.suggestion[0] = sug('C1')
+    setup()
+    renderPage()
+    await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+    // the save goes through; the request for the next step fails once
+    vi.mocked(api.getDocumentCheck).mockRejectedValueOnce(new Error('network down'))
+    fireEvent.click(saveButton())
+    expect(await screen.findByText('Saved. Could not open the next step.')).toBeInTheDocument()
+    expect(saveButton()).toBeDisabled()
+    fireEvent.click(saveButton())
+    fireEvent.keyDown(window, { key: 'n' })
+    expect(api.saveRow).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(screen.getByTestId('mention-label')).toHaveTextContent('glucose'))
+    expect(api.saveRow).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText('Saved. Could not open the next step.')).toBeNull()
+  })
+
+  it('a failed save keeps the row and lets the person save again', async () => {
+    fx.suggestion[0] = sug('C1')
+    setup()
+    renderPage()
+    await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+    vi.mocked(api.saveRow).mockRejectedValueOnce(new Error('Server unavailable'))
+    fireEvent.click(saveButton())
+    expect(await screen.findByText('Server unavailable')).toBeInTheDocument()
+    expect(saveButton()).toBeEnabled()
+    fireEvent.click(saveButton())
+    await waitFor(() => expect(screen.getByTestId('mention-label')).toHaveTextContent('glucose'))
+    expect(api.saveRow).toHaveBeenCalledTimes(2)
+  })
+
   it('asks for feedback after a save before moving on', async () => {
     fx.suggestion[0] = sug('C1')
     setup({ collect_feedback: true })

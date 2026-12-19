@@ -53,6 +53,8 @@ export function AnnotateV2() {
   // After a save the row waits here for its hint and confidence before the page moves on.
   const [pendingFeedback, setPendingFeedback] = useState<{ idx: number; term: string; then: Screen } | null>(null)
   const [showReflection, setShowReflection] = useState(false)
+  // Saved, but where to go next could not be worked out (a request failed).
+  const [stalled, setStalled] = useState<{ idx: number; row: RowData } | null>(null)
   const askedDocs = useRef(new Set<string>())
   const lastAsk = useRef(new Map<number, number>())
   const startedFor = useRef<string | null>(null)
@@ -95,12 +97,25 @@ export function AnnotateV2() {
     if (next.kind === 'finish' && collectFeedback && !reflection) setShowReflection(true)
   }
 
-  const onSaved = async (idx: number, row: RowData) => {
-    qc.invalidateQueries({ queryKey: ['progress', name] })
-    qc.invalidateQueries({ queryKey: ['row', name, idx], refetchType: 'none' })
-    const next = await afterSave(idx)
+  // The step after a save. A failure here never re-saves the row: the mention screen
+  // stays locked and offers Try again, which runs only this step.
+  const goOn = async (idx: number, row: RowData) => {
+    setStalled(null)
+    let next: Screen
+    try {
+      next = await afterSave(idx)
+    } catch {
+      setStalled({ idx, row })
+      return
+    }
     if (collectFeedback && !row.feedback) setPendingFeedback({ idx, term: row.label, then: next })
     else proceed(next)
+  }
+
+  const onSaved = (idx: number, row: RowData) => {
+    qc.invalidateQueries({ queryKey: ['progress', name] })
+    qc.invalidateQueries({ queryKey: ['row', name, idx], refetchType: 'none' })
+    void goOn(idx, row)
   }
 
   const submitFeedback = async (hint: string, confidence: string) => {
@@ -131,6 +146,7 @@ export function AnnotateV2() {
     askedDocs.current = new Set()
     lastAsk.current = new Map()
     setScreen({ kind: 'loading' })
+    setStalled(null)
     const start = async (): Promise<Screen> => {
       const p = await api.getProgress(name)
       if (p.total === 0) return { kind: 'finish' }
@@ -183,6 +199,8 @@ export function AnnotateV2() {
           lastAsk={lastAsk}
           paused={!!pendingFeedback || showReflection}
           onSaved={onSaved}
+          stalled={stalled?.idx === screen.idx}
+          onRetry={() => { if (stalled) void goOn(stalled.idx, stalled.row) }}
           reflection={collectFeedback ? { done: !!reflection, open: () => setShowReflection(true) } : undefined}
         />
       )}

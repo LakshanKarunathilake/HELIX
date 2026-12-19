@@ -30,8 +30,11 @@ export interface MentionScreenProps {
   lastAsk: MutableRefObject<Map<number, number>>
   /** A dialog of the page is open: it owns the keyboard and the countdown waits. */
   paused: boolean
-  /** Called after a successful save; the page decides where to go. */
-  onSaved: (idx: number, row: RowData) => Promise<void>
+  /** Called once after a successful save; the page decides where to go and handles its own failures. */
+  onSaved: (idx: number, row: RowData) => void
+  /** Saved, but the page could not work out the next step: offer Try again (never another save). */
+  stalled: boolean
+  onRetry: () => void
   reflection?: { done: boolean; open: () => void }
 }
 
@@ -41,7 +44,7 @@ export interface MentionScreenProps {
  * a new one per row (keyed by `idx`), so every per-row state starts fresh.
  */
 export function MentionScreen({
-  sessionName, cfg, idx, askedDocs, lastAsk, paused, onSaved, reflection,
+  sessionName, cfg, idx, askedDocs, lastAsk, paused, onSaved, stalled, onRetry, reflection,
 }: MentionScreenProps) {
   const qc = useQueryClient()
   const kb = cfg.kbs[0]
@@ -232,12 +235,16 @@ export function MentionScreen({
     try {
       await api.saveRow(sessionName, idx, { [kb.name]: sel }, null, provenance(sel, interacted),
         { fill_same_word: cfg.same_word_fill !== 'off' })
-      await onSaved(idx, row)
     } catch (e) {
+      // Not saved: the person may try again.
       setWarning(e instanceof Error ? e.message : 'Could not save this mention')
       busyRef.current = false
       setBusy(false)
+      return
     }
+    // Saved. busyRef stays set, so this screen never saves the row a second time
+    // (that would log a revision the person never made); the page moves on.
+    onSaved(idx, row)
   }
   const saveRef = useRef(save)
   saveRef.current = save
@@ -399,7 +406,13 @@ export function MentionScreen({
 
       <div className="bg-white border-t border-gray-200 px-6 py-3 max-md:px-3 max-md:pt-2 max-md:pb-[max(0.5rem,env(safe-area-inset-bottom))] flex-shrink-0">
         <div className="flex items-center gap-3 max-md:flex-col max-md:items-stretch max-md:gap-2">
-          {warning ? (
+          {stalled ? (
+            <div className="flex items-center gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-1.5 flex-1 min-w-0 max-sm:flex-wrap">
+              <AlertCircle className="w-4 h-4 flex-shrink-0" />
+              <span className="min-w-0 break-words">Saved. Could not open the next step.</span>
+              <button className="btn-secondary text-xs py-1 ml-auto" onClick={onRetry}>Try again</button>
+            </div>
+          ) : warning ? (
             <div className="flex items-center gap-2 text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5 flex-1 min-w-0 break-words">
               <AlertCircle className="w-4 h-4 flex-shrink-0" /> {warning}
             </div>
