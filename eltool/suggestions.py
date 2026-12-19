@@ -75,8 +75,9 @@ def load_suggestions(path: Path, input_df: pd.DataFrame) -> dict[int, Suggestion
     path = Path(path)
     st = path.stat()
     key = (str(path), st.st_mtime_ns, st.st_size, len(input_df))
-    if key in _CACHE:
-        return _CACHE[key]
+    hit = _CACHE.get(key)
+    if hit is not None:
+        return hit
     try:
         df = pd.read_csv(path, dtype=str, keep_default_na=False,
                          usecols=lambda c: c in REQUIRED + OPTIONAL)

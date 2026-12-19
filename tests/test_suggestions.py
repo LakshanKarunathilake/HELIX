@@ -199,3 +199,23 @@ def test_moved_off_suggestion_is_override(tmp_path, monkeypatch):
 
 def test_forged_preselected_id_ignored(tmp_path, monkeypatch):
     assert _method(tmp_path, monkeypatch, "C9", "C9", True) == "user_override"
+
+
+def test_hidden_suggestion_not_recorded_c1(tmp_path, monkeypatch):
+    client, path = _setup(tmp_path, monkeypatch, study_condition="C1")
+    _save(client, value="C1", top1_id="C5", preselected_id="C1", user_interacted=True)
+    r = _row(path)
+    assert r["_suggested_id"] == "" and r["_suggestion_source"] == ""
+    assert r["_method"] == "user_override"
+
+
+def test_bad_ai_status_stored_empty(tmp_path, monkeypatch):
+    client, path = _setup(tmp_path, monkeypatch, study_condition="C2")
+    _save(client, value="C1", top1_id="C5", ai_status_shown="bogus")
+    assert _row(path)["_ai_status"] == ""
+
+
+def test_missing_file_gives_no_suggestion(tmp_path, monkeypatch):
+    client, path = _setup(tmp_path, monkeypatch)
+    (tmp_path / NAME / "suggestions.csv").unlink()
+    assert _get(client).json()["suggestion"] is None

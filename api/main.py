@@ -1332,6 +1332,8 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
     out_path = _out(name, user)
     who = _who(cfg, user)
     sug = session_suggestions(name, cfg, df).get(idx) if _suggestion_cols_on(cfg) else None
+    if sug is not None and suggestion_payload(sug, None, cfg) is None:
+        sug = None    # not shown to the person, so not recorded and not a reference
     provenance = _provenance_for(cfg, req, sug=sug)
     panels = fb.format_panels(req.panels) if cfg.collect_feedback else None
     with _WRITE_LOCK, _decision_log(user) as tx:   # atomic read-modify-write
