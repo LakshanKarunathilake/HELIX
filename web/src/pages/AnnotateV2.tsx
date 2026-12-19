@@ -5,9 +5,10 @@ import { AlertCircle, CheckCircle2, Loader2, NotebookPen, PartyPopper } from 'lu
 import * as api from '@/api/client'
 import { FeedbackPrompt } from '@/components/FeedbackPrompt'
 import { ReflectionModal } from '@/components/ReflectionModal'
+import { DocumentCheck } from '@/components/v2/DocumentCheck'
 import { MentionScreen } from '@/components/v2/MentionScreen'
 import { nextToVisit } from '@/lib/nextMention'
-import type { DocumentCheck, RowData } from '@/types'
+import type { DocumentCheck as CheckData, RowData } from '@/types'
 
 /** What the page shows: one mention, a document's check, or the end of the session. */
 type Screen =
@@ -61,7 +62,7 @@ export function AnnotateV2() {
 
   // ── where to go ────────────────────────────────────────────────────────
   // A mention of a document whose check data is at hand opens without fetching it again.
-  const toMention = (idx: number, dc: DocumentCheck): Screen => {
+  const toMention = (idx: number, dc: CheckData): Screen => {
     qc.setQueryData(['document-check', name, idx], dc)
     return { kind: 'mention', idx }
   }
@@ -127,11 +128,15 @@ export function AnnotateV2() {
     proceed(then)
   }
 
+  // A check opened from the header before the document was done goes back to the
+  // document's first open mention from where the person was; otherwise the next document.
   const onFinishDocument = async () => {
     if (screen.kind !== 'check') return
     setError('')
     try {
-      proceed(await nextDocument(screen.docId))
+      const dc = await api.getDocumentCheck(name, screen.idx)
+      const t = nextToVisit(dc.mentions, screen.idx - 1)
+      proceed(t !== 'check' ? toMention(t, dc) : await nextDocument(screen.docId))
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     }
@@ -202,16 +207,20 @@ export function AnnotateV2() {
           stalled={stalled?.idx === screen.idx}
           onRetry={() => { if (stalled) void goOn(stalled.idx, stalled.row) }}
           reflection={collectFeedback ? { done: !!reflection, open: () => setShowReflection(true) } : undefined}
+          onOpenCheck={checkOn && !pendingFeedback
+            ? docId => { setStalled(null); setScreen({ kind: 'check', idx: screen.idx, docId }) }
+            : undefined}
         />
       )}
 
-      {/* Task 14 replaces this with <DocumentCheck sessionName cfg idx onFinish={onFinishDocument} />. */}
       {screen.kind === 'check' && (
-        <div data-testid="check-placeholder" className="max-w-3xl mx-auto p-6 max-md:p-3 space-y-3">
-          <h2 className="text-lg font-semibold text-gray-900">Document check</h2>
-          <p className="text-sm text-gray-500 break-all">Document {screen.docId}</p>
-          <button className="btn-primary" onClick={() => void onFinishDocument()}>Finish document</button>
-        </div>
+        <DocumentCheck
+          key={`check-${screen.docId}-${screen.idx}`}
+          sessionName={name}
+          cfg={cfg}
+          idx={screen.idx}
+          onFinish={onFinishDocument}
+        />
       )}
 
       {screen.kind === 'finish' && (

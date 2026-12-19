@@ -137,6 +137,10 @@ function setup(cfgOver: Record<string, unknown> = {}) {
   vi.mocked(api.getDocumentGraph).mockResolvedValue({ nodes: [], edges: [], enabled: true })
   vi.mocked(api.getFeedbackOptions).mockResolvedValue({ hints: [], confidence: [] })
   vi.mocked(api.getReflection).mockResolvedValue(null)
+  vi.mocked(api.postCheckEvent).mockImplementation(async (_n, body) => ({
+    doc_id: 'D1', opened_at: 'now', finished_at: body.event === 'finish' ? 'now' : '',
+    flagged: [], opened: [], looks_right: [], changed: [],
+  }))
 }
 
 function renderPage() {
@@ -214,7 +218,7 @@ describe('AnnotateV2', () => {
     expect(await vi.mocked(api.saveRow).mock.results[0].value).toEqual({ ok: true, filled: [2, 3] })
     expect(screen.getByText('Mention 2 of 2')).toBeInTheDocument()
     expect(screen.getByText('2 more filled from the same word')).toBeInTheDocument()
-    expect(screen.queryByTestId('check-placeholder')).toBeNull()
+    expect(screen.queryByTestId('document-check')).toBeNull()
   })
 
   it('opens the check when only the head is left', async () => {
@@ -229,7 +233,7 @@ describe('AnnotateV2', () => {
     renderPage()
     await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
     fireEvent.click(saveButton())
-    expect(await screen.findByTestId('check-placeholder')).toBeInTheDocument()
+    expect(await screen.findByTestId('document-check')).toBeInTheDocument()
     expect(api.getRow).not.toHaveBeenCalledWith('s', 1)
   })
 
@@ -238,7 +242,7 @@ describe('AnnotateV2', () => {
     fx.filled = { 2: 0, 3: 0 }
     setup()
     renderPage()
-    expect(await screen.findByTestId('check-placeholder')).toBeInTheDocument()
+    expect(await screen.findByTestId('document-check')).toBeInTheDocument()
     expect(api.getRow).not.toHaveBeenCalled()
   })
 
@@ -252,7 +256,7 @@ describe('AnnotateV2', () => {
     setup()
     renderPage()
     expect(await screen.findByTestId('finished')).toBeInTheDocument()
-    expect(screen.queryByTestId('check-placeholder')).toBeNull()
+    expect(screen.queryByTestId('document-check')).toBeNull()
   })
 
   it('late AI answer offers Use this without changing the selection', async () => {
@@ -381,7 +385,7 @@ describe('AnnotateV2', () => {
     await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
     fireEvent.click(saveButton())
     await waitFor(() => expect(screen.getByTestId('mention-label')).toHaveTextContent('glucose'))
-    expect(screen.queryByTestId('check-placeholder')).toBeNull()
+    expect(screen.queryByTestId('document-check')).toBeNull()
     expect(screen.getByText('Document')).toHaveTextContent('Document D2')
     expect(screen.getByText('Mention 1 of 2')).toBeInTheDocument()
   })
@@ -399,6 +403,43 @@ describe('AnnotateV2', () => {
     fireEvent.click(saveButton())
     fireEvent.click(await screen.findByRole('button', { name: 'Finish document' }))
     await waitFor(() => expect(screen.getByTestId('mention-label')).toHaveTextContent('glucose'))
+  })
+
+  it('the header opens the check of the current document', async () => {
+    fx.suggestion[0] = sug('C1')
+    setup()
+    renderPage()
+    await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Document check' }))
+    expect(await screen.findByTestId('document-check')).toBeInTheDocument()
+    expect(screen.queryByTestId('mention-label')).toBeNull()
+    expect(api.getDocumentCheck).toHaveBeenLastCalledWith('s', 0)
+    await waitFor(() => expect(api.postCheckEvent).toHaveBeenCalledWith('s', { idx: 0, event: 'open', flagged: [] }))
+    expect(api.saveRow).not.toHaveBeenCalled()
+  })
+
+  it('Finish document in a check opened from the header goes back to the open mention', async () => {
+    fx.mentions = [
+      { idx: 0, label: 'metformin', span: at('metformin'), head: 0 },
+      { idx: 1, label: 'Metformin', span: at('Metformin'), head: 0 },
+      { idx: 2, label: 'glucose', span: at('glucose'), head: 2, doc: 'D2' },
+    ]
+    fx.suggestion[0] = sug('C1')
+    setup()
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'Document check' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Finish document' }))
+    await waitFor(() => expect(screen.getByTestId('mention-label')).toHaveTextContent('metformin'))
+    expect(screen.queryByTestId('document-check')).toBeNull()
+    expect(screen.getByText('Document')).toHaveTextContent('Document D1')
+    expect(api.saveRow).not.toHaveBeenCalled()
+  })
+
+  it('has no header check button when the check is off', async () => {
+    setup({ document_check: false })
+    renderPage()
+    await waitFor(() => expect(card('C3')).not.toBeNull())
+    expect(screen.queryByRole('button', { name: 'Document check' })).toBeNull()
   })
 
   it('a shown repeat says which mention it was filled from', async () => {

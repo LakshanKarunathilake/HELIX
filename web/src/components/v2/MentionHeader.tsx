@@ -1,7 +1,7 @@
-import { CheckCircle2, Download, NotebookPen } from 'lucide-react'
+import { CheckCircle2, ClipboardCheck, Download, NotebookPen } from 'lucide-react'
 
 /** The mention screen's top bar: where the annotator is in the session and the document. */
-export function MentionHeader({ sessionName, docId, position, filled, reflection, onExport }: {
+export function MentionHeader({ sessionName, docId, position, filled, reflection, onExport, onOpenCheck }: {
   sessionName: string
   docId?: string
   /** k of n among the mentions this annotator visits; null while the document loads. */
@@ -11,6 +11,8 @@ export function MentionHeader({ sessionName, docId, position, filled, reflection
   /** Feedback sessions only. */
   reflection?: { done: boolean; open: () => void }
   onExport: () => void
+  /** Opens the document check (spec 5.6: it "can be reopened from the header"); absent = no button. */
+  onOpenCheck?: () => void
 }) {
   return (
     <div className="bg-white border-b border-gray-200 px-6 py-3 max-md:px-3 max-md:py-2 flex-shrink-0">
@@ -40,6 +42,11 @@ export function MentionHeader({ sessionName, docId, position, filled, reflection
             >
               <NotebookPen className="w-3.5 h-3.5" /> Reflection
               {reflection.done && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />}
+            </button>
+          )}
+          {onOpenCheck && (
+            <button className="btn-secondary text-xs py-1" onClick={onOpenCheck}>
+              <ClipboardCheck className="w-3.5 h-3.5" /> Document check
             </button>
           )}
           <button className="btn-secondary text-xs py-1" onClick={onExport}>

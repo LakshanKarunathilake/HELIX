@@ -5,6 +5,7 @@ import { AlertCircle, Ban, CheckCircle2, ChevronRight, Loader2, X } from 'lucide
 import * as api from '@/api/client'
 import { CountdownTimer } from '@/components/CountdownTimer'
 import { preselect } from '@/lib/preselect'
+import { buildProvenance, parseIds } from '@/lib/provenance'
 import type { AiInfo, PanelName, RowData, SessionConfig } from '@/types'
 import { AiNote } from './AiNote'
 import { CandidateList } from './CandidateList'
@@ -16,10 +17,6 @@ import { FilledFromNote, SameWordLine } from './SameWordNotes'
 const DEFAULT_AUTO_SELECT_SECS = 5
 const POLL_MS = 3000          // spec: ask again every 3 s while the AI answer is pending
 const ASK_AGAIN_MS = 10_000   // a near-tie row back at 'none' is asked at most once per 10 s
-
-// Stored selections are pipe-joined ids; "NIL" and "" are single-valued sentinels.
-const parseIds = (v?: string): string[] =>
-  v && v !== 'NIL' ? v.split('|').map(s => s.trim()).filter(Boolean) : []
 
 export interface MentionScreenProps {
   sessionName: string
@@ -36,6 +33,8 @@ export interface MentionScreenProps {
   stalled: boolean
   onRetry: () => void
   reflection?: { done: boolean; open: () => void }
+  /** Opens this document's check (the header button); absent when the check is off. */
+  onOpenCheck?: (docId: string) => void
 }
 
 /**
@@ -44,7 +43,7 @@ export interface MentionScreenProps {
  * a new one per row (keyed by `idx`), so every per-row state starts fresh.
  */
 export function MentionScreen({
-  sessionName, cfg, idx, askedDocs, lastAsk, paused, onSaved, stalled, onRetry, reflection,
+  sessionName, cfg, idx, askedDocs, lastAsk, paused, onSaved, stalled, onRetry, reflection, onOpenCheck,
 }: MentionScreenProps) {
   const qc = useQueryClient()
   const kb = cfg.kbs[0]
@@ -210,20 +209,16 @@ export function MentionScreen({
   const replaceWith = (id: string) => { setSelection(id); touch() }
 
   // Pilot-study signals for one save; `top1_id` is the dense rank-1 candidate (as on the old screen).
-  const provenance = (sel: string, interacted: boolean): api.RowProvenance => {
-    const dense = candQ.data?.dense ?? []
-    const rank = dense.findIndex(c => c.id === (parseIds(sel)[0] ?? ''))
-    return {
-      elapsed_ms: Math.round(performance.now() - rowStartRef.current),
-      selected_rank: rank >= 0 ? rank + 1 : null,
-      top1_id: dense[0]?.id ?? '',
-      user_interacted: interacted,
-      manual_entry: manualEntryRef.current,
-      panels: [...panelsRef.current],
-      preselected_id: opened?.preselectedId ?? '',
-      ...(opened?.status ? { ai_status_shown: opened.status } : {}),
-    }
-  }
+  const provenance = (sel: string, interacted: boolean): api.RowProvenance => buildProvenance({
+    selection: sel,
+    interacted,
+    dense: candQ.data?.dense ?? [],
+    elapsedMs: performance.now() - rowStartRef.current,
+    manualEntry: manualEntryRef.current,
+    panels: [...panelsRef.current],
+    preselectedId: opened?.preselectedId ?? '',
+    aiStatusShown: opened?.status,
+  })
 
   const save = async (interacted: boolean) => {
     if (busyRef.current || !row) return
@@ -286,6 +281,7 @@ export function MentionScreen({
         filled={filledCount}
         reflection={reflection}
         onExport={() => api.exportCSV(sessionName)}
+        onOpenCheck={onOpenCheck && doc && !busy ? () => onOpenCheck(doc.doc_id) : undefined}
       />
 
       {/* one column below md: the mention and its document, then the candidates */}
