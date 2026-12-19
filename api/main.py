@@ -41,6 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from eltool.config import SLUG_RE, GraphConnection, KBConfig, SessionConfig
 from eltool import feedback as fb
 from eltool.provenance import classify_method
+from eltool.suggestions import session_suggestions, suggestion_payload, unsure_cut
 from eltool.review import review_payload
 from eltool.hosting import auth_enabled, check_neo4j_uri, check_outbound_url, cors_origins, hosted_mode
 from eltool import decisions, invites, limits, same_word, selfservice, userdb
@@ -1069,7 +1070,7 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
     if idx < 0 or idx >= len(df):
         raise HTTPException(404, "Row index out of range")
     out_df = load_output(_out(name, user), df, [k.name for k in cfg.kbs],
-                         same_word=_same_word_on(cfg))
+                         same_word=_same_word_on(cfg), suggestion=_suggestion_cols_on(cfg))
     row = df.iloc[idx].fillna("").to_dict()
 
     context_text: str | None = None
@@ -1143,6 +1144,10 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
         if hint:
             feedback = {"hint": hint, "confidence": str(out_df.at[idx, CONFIDENCE_COL] or "")}
 
+    sugs = session_suggestions(name, cfg, df)
+    suggestion = suggestion_payload(
+        sugs.get(idx), unsure_cut(sugs, cfg.check_unsure_quantile), cfg)
+
     return {
         "idx": idx,
         "total": len(df),
@@ -1160,6 +1165,7 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
         "review": review_payload(out_df, idx) if cfg.review_mode else None,
         # Mode C auto rows: shown read-only, never saved by the human.
         "ai_accepted": _ai_accepted(cfg, out_df, idx),
+        "suggestion": suggestion,
     }
 
 
@@ -1190,7 +1196,8 @@ def save_rows_batch(name: str, req: BatchAnnotateRequest, user=Depends(annotator
             _check_annotations(u.annotations, kb_names)
     with _WRITE_LOCK, metrics.timer("write.batch", name, rows=len(req.updates)), \
             _decision_log(user) as tx:
-        out_df = init_output(out_path, df, kb_names, who, same_word=_same_word_on(cfg))
+        out_df = init_output(out_path, df, kb_names, who, same_word=_same_word_on(cfg),
+                             suggestion=_suggestion_cols_on(cfg))
         for u in req.updates:
             if u.idx < 0 or u.idx >= n or _ai_accepted(cfg, out_df, u.idx):
                 continue
@@ -1253,6 +1260,11 @@ def _records_provenance(cfg) -> bool:
     return bool(cfg.study_condition or cfg.review_mode)
 
 
+def _suggestion_cols_on(cfg) -> bool:
+    """The four suggestion columns exist: a prepared file and a recording session."""
+    return bool(cfg.suggestions_file) and _records_provenance(cfg)
+
+
 def _ai_accepted(cfg, out_df: pd.DataFrame, idx: int) -> bool:
     """Mode C: the AI accepted this row on its own; it is not the human's to edit."""
     if not cfg.review_mode or ROUTE_COL not in out_df.columns or "_method" not in out_df.columns:
@@ -1268,18 +1280,35 @@ _AI_WRITTEN_COLS = ("_llm_id", "_llm_confidence", "_llm_level", "_llm_label",
                     "_top1_id", "_rationale", "_route")
 
 
-def _provenance_for(cfg, req: AnnotateRequest) -> dict[str, str] | None:
+_AI_STATUSES = ("none", "pending", "ready", "unavailable")
+
+
+def _provenance_for(cfg, req: AnnotateRequest, sug=None, ai_final: str | None = None,
+                    ai_pick: str = "") -> dict[str, str] | None:
     """Build the provenance row for a study or review session (None for ordinary ones)."""
     if not _records_provenance(cfg):
         return None
     selected = "|".join(req.annotations[k] for k in sorted(req.annotations))
+    # the screen's pre-selected pick is the reference only if the server knows it
+    known = {x for x in ((sug.suggested_id if sug else ""), ai_final or "",
+                         req.top1_id or "") if x}
+    pre = str(req.preselected_id or "")
+    reference = pre if pre and pre in known else (req.top1_id or "")
     return {
         "_method": classify_method(
             selected=selected,
             top1_id=req.top1_id or "",
             user_interacted=req.user_interacted,
             manual_entry=req.manual_entry,
+            reference_id=reference,
         ),
+        **({
+            "_suggested_id": sug.suggested_id if sug else "",
+            "_suggestion_source": sug.source if sug else "",
+            "_ai_status": (req.ai_status_shown
+                           if req.ai_status_shown in _AI_STATUSES else ""),
+            "_ai_pick": ai_pick or "",
+        } if _suggestion_cols_on(cfg) else {}),
         "_elapsed_ms": "" if req.elapsed_ms is None else str(req.elapsed_ms),
         "_selected_rank": "" if req.selected_rank is None else str(req.selected_rank),
         "_top1_id": req.top1_id or "",
@@ -1302,13 +1331,15 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
         _check_annotations(req.annotations, [k.name for k in cfg.kbs])
     out_path = _out(name, user)
     who = _who(cfg, user)
-    provenance = _provenance_for(cfg, req)
+    sug = session_suggestions(name, cfg, df).get(idx) if _suggestion_cols_on(cfg) else None
+    provenance = _provenance_for(cfg, req, sug=sug)
     panels = fb.format_panels(req.panels) if cfg.collect_feedback else None
     with _WRITE_LOCK, _decision_log(user) as tx:   # atomic read-modify-write
         out_df = init_output(out_path, df, [k.name for k in cfg.kbs], who,
                              provenance=_records_provenance(cfg),
                              feedback=cfg.collect_feedback, llm=_records_llm(cfg),
-                             same_word=_same_word_on(cfg))
+                             same_word=_same_word_on(cfg),
+                             suggestion=_suggestion_cols_on(cfg))
         if _ai_accepted(cfg, out_df, idx):
             raise HTTPException(409, AI_ACCEPTED_MSG)
         filled_col = FILLED_FROM_COL in out_df.columns
