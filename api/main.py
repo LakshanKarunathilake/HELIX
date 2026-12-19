@@ -22,7 +22,7 @@ import uuid
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import pandas as pd
 import requests
@@ -44,7 +44,7 @@ from eltool.provenance import classify_method
 from eltool.suggestions import session_suggestions, suggestion_payload, unsure_cut
 from eltool.review import review_payload
 from eltool.hosting import auth_enabled, check_neo4j_uri, check_outbound_url, cors_origins, hosted_mode
-from eltool import decisions, invites, limits, near_tie, same_word, selfservice, userdb
+from eltool import checks, decisions, invites, limits, near_tie, same_word, selfservice, userdb
 from eltool.auth import (annotator_access, auth_gate, creator_access, csrf_gate, current_user,
                          require_admin, session_access, session_owner_access)
 from api import auth_routes, review_routes
@@ -59,7 +59,7 @@ from eltool.llm_reranker import LLMRerankError, LLMReranker
 from eltool.outbound import ADMIN, OutboundPolicy, policy_for
 from eltool.metrics import metrics
 from eltool.session import (
-    ai_answers_path, input_copy_path, list_sessions, output_csv_path, output_snapshot_path,
+    ai_answers_path, checks_path, input_copy_path, list_sessions, output_csv_path, output_snapshot_path,
     reflection_path, session_config_path, session_dir,
 )
 from eltool.store import (
@@ -2240,6 +2240,85 @@ def document_mentions(name: str, idx: int = -1, doc_id: str = "",
         })
     return {"doc_id": doc_id, "kb_names": kb_names, "mentions": mentions}
 
+
+
+def _check_doc(name: str, idx: int):
+    """(cfg, input df, doc_id, rows of the document) for the check endpoints."""
+    cfg = _load_cfg(name)
+    if not cfg.doc_id_col:
+        raise HTTPException(400, "This session has no doc_id_col configured.")
+    df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
+    if idx < 0 or idx >= len(df):
+        raise HTTPException(404, "Row index out of range")
+    doc_id = str(df.iloc[idx].get(cfg.doc_id_col, "")).strip()
+    same = df.index[df[cfg.doc_id_col].astype(str).str.strip() == doc_id].tolist()
+    return cfg, df, doc_id, same
+
+
+@app.get("/api/sessions/{name}/documents/check")
+def document_check(name: str, idx: int = -1, user=Depends(session_access)):
+    """Everything the end-of-document check shows: each mention with the caller's
+    pick, its same-word head, the suggestion fields the row screen uses, and the
+    caller's check record (None before the first event)."""
+    cfg, df, doc_id, same = _check_doc(name, idx)
+    kb_names = [k.name for k in cfg.kbs]
+    out_df = load_output(_out(name, user), df, kb_names,
+                         same_word=_same_word_on(cfg), suggestion=_suggestion_cols_on(cfg))
+    head_map = same_word.heads(df, cfg.doc_id_col, cfg.label_column)
+    sugs = session_suggestions(name, cfg, df)
+    cut = unsure_cut(sugs, cfg.check_unsure_quantile)
+    store = near_tie.AiAnswerStore(ai_answers_path(name))
+    mentions = []
+    for i in same:
+        row = df.iloc[i].fillna("").to_dict()
+        filled = (str(out_df.at[i, FILLED_FROM_COL] or "").strip()
+                  if FILLED_FROM_COL in out_df.columns else "")
+        sug = suggestion_payload(sugs.get(i), cut, cfg)
+        ai = None
+        if sug is not None and sug["near_tie"]:
+            ai = near_tie.ai_info(name, i, sug["id"], store)
+        mentions.append({
+            "idx": int(i),
+            "label": str(row.get(cfg.label_column, "")),
+            "span": str(row.get(cfg.span_col, "") or "") if cfg.span_col else "",
+            "selected": {kb: str(out_df.at[i, kb] or "") for kb in kb_names},
+            "filled_from": int(filled) if filled.lstrip("-").isdigit() else None,
+            "head": int(head_map.get(i, i)),
+            "confidence": sug["confidence"] if sug else None,
+            "near_tie": bool(sug["near_tie"]) if sug else False,
+            "unsure": bool(sug["unsure"]) if sug else False,
+            "suggested_id": sug["id"] if sug else "",
+            "ai": ai,
+        })
+    return {"doc_id": doc_id, "kb_names": kb_names, "unsure_cut": cut, "mentions": mentions,
+            "check": checks.read_check(checks_path(name, user.id if user else None), doc_id)}
+
+
+class CheckEventRequest(BaseModel):
+    idx: int
+    event: Literal["open", "finish", "looks_right", "opened", "changed"]
+    row: int | None = None
+    flagged: list[int] | None = None
+
+
+@app.post("/api/sessions/{name}/documents/check")
+def document_check_event(name: str, req: CheckEventRequest, user=Depends(annotator_access)):
+    """Store one thing the annotator did on the check screen. Never touches the
+    annotation layer."""
+    _, _, doc_id, same = _check_doc(name, req.idx)
+    row = None
+    if req.event in ("looks_right", "opened", "changed"):
+        if req.row is None:
+            raise HTTPException(400, "This event needs a row.")
+        if req.row not in same:
+            raise HTTPException(400, "Row is not in this document.")
+        row = req.row
+    flagged = req.flagged if req.event == "open" else None
+    if flagged is not None and any(i not in same for i in flagged):
+        raise HTTPException(400, "A flagged row is not in this document.")
+    with _WRITE_LOCK:
+        return checks.apply_event(checks_path(name, user.id if user else None),
+                                  doc_id, req.event, row, flagged)
 
 class AskAiRequest(BaseModel):
     idx: int
