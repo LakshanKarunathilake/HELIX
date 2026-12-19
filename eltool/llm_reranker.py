@@ -50,6 +50,11 @@ MAX_CONCURRENT_CALLS = max(1, int(os.environ.get("HELIX_LLM_MAX_CONCURRENCY") or
 LLM_QUEUE_SECONDS = 5.0
 _LLM_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_CALLS)
 
+# A prepared (near-tie) question is sent as round 2 sent it.
+PREPARED_TOOL = "record_answer"
+PREPARED_TOOL_DESCRIPTION = "Record the answer."
+PREPARED_MAX_TOKENS = 1024
+
 _CACHE_DIR = Path(os.environ.get("HELIX_LLM_CACHE_DIR",
                                  Path.home() / ".cache" / "helix_llm_rerank"))
 
@@ -376,6 +381,23 @@ class LLMReranker:
         value, cached = self._cached_call(key, call)
         return RerankResult(**{**value, "cached": cached})
 
+    def ask_prepared(self, system: str, user: str, schema: dict[str, Any],
+                     timeout: float = 60.0) -> dict[str, Any]:
+        """Ask a prepared question exactly as written (round 2's near-tie
+        question): this system and user text, one forced ``record_answer`` tool
+        with ``schema``, temperature 0, thinking off. Returns the tool-call
+        arguments. Never cached.
+
+        One call is one HTTP request (no SDK retries) of at most ``timeout``
+        seconds, for this request only: an instance shared through the server's
+        cache keeps its own timeout. Same slots, limits and refusal handling as
+        ``rank``."""
+        if self.provider != "openai":
+            raise LLMRerankError("Near-tie questions need the OpenAI-compatible provider.",
+                                 public=True)
+        return self._guarded(lambda: self._send_prepared(system, user, schema, timeout),
+                             timeout)
+
     # ── internals ────────────────────────────────────────────────────────────
     def _check_ready(self) -> None:
         if self.provider == "openai" and not self.base_url:
@@ -494,6 +516,13 @@ class LLMReranker:
         takes one of the owner's slots and counts against their hour; a limit
         or an oversized reply becomes an ``LLMRerankError`` with the user's
         message, so callers degrade as for any other re-rank failure."""
+        return self._guarded(lambda: self._send_request(user_text, schema, tool_name),
+                             self.timeout)
+
+    def _guarded(self, send: Callable[[], dict[str, Any]], seconds: float) -> dict[str, Any]:
+        """Run ``send`` (one model request) under the slots, the limits, the
+        strict deadline of ``seconds`` and the refusal handling every request
+        shares."""
         try:
             with limits.outbound_call(self.policy):
                 # self-service sessions have their own slots, so they can never
@@ -504,11 +533,11 @@ class LLMReranker:
                                         public=True)
                 try:
                     if not self.policy.strict:
-                        return self._send_request(user_text, schema, tool_name)
+                        return send()
                     # the whole request (connect, reply) within its timeout
-                    with pinning.deadline(self.timeout) as dl:
+                    with pinning.deadline(seconds) as dl:
                         try:
-                            return self._send_request(user_text, schema, tool_name)
+                            return send()
                         except Exception as e:
                             if dl.passed():
                                 raise LLMRerankError(limits.TOO_SLOW, public=True) from e
@@ -578,6 +607,38 @@ class LLMReranker:
             return json.loads(calls[0].function.arguments or "{}")
         except (TypeError, ValueError) as e:
             raise LLMRerankError(f"Bad function-call arguments: {e}") from e
+
+    def _send_prepared(self, system: str, user: str, schema: dict[str, Any],
+                       timeout: float) -> dict[str, Any]:
+        """The request body is exactly round 2's (the gate in front of the lab
+        model refuses any other key): model, messages, max_tokens, temperature,
+        tools, tool_choice, and chat_template_kwargs (sent through extra_body)."""
+        client = self._client_lazy().with_options(max_retries=0, timeout=timeout)
+        tool = {"type": "function",
+                "function": {"name": PREPARED_TOOL, "description": PREPARED_TOOL_DESCRIPTION,
+                             "parameters": schema}}
+        try:
+            resp = client.chat.completions.create(
+                model=self.model, max_tokens=PREPARED_MAX_TOKENS, temperature=0,
+                messages=[{"role": "system", "content": system},
+                          {"role": "user", "content": user}],
+                tools=[tool],
+                tool_choice={"type": "function", "function": {"name": PREPARED_TOOL}},
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+            )
+        except Exception as e:
+            raise LLMRerankError(f"LLM request failed: {e}") from e
+        choices = getattr(resp, "choices", None) or []
+        calls = (getattr(choices[0].message, "tool_calls", None) or []) if choices else []
+        if not calls:
+            raise LLMRerankError("Model did not return a function call.", public=True)
+        try:
+            args = json.loads(calls[0].function.arguments or "{}")
+        except (TypeError, ValueError) as e:
+            raise LLMRerankError(f"Bad function-call arguments: {e}") from e
+        if not isinstance(args, dict):
+            raise LLMRerankError("The function-call arguments are not an object.", public=True)
+        return args
 
     def _cached_call(self, key: str, call: Callable[[], dict[str, Any]]) -> tuple[dict[str, Any], bool]:
         if self.use_cache:

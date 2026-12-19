@@ -44,7 +44,7 @@ from eltool.provenance import classify_method
 from eltool.suggestions import session_suggestions, suggestion_payload, unsure_cut
 from eltool.review import review_payload
 from eltool.hosting import auth_enabled, check_neo4j_uri, check_outbound_url, cors_origins, hosted_mode
-from eltool import decisions, invites, limits, same_word, selfservice, userdb
+from eltool import decisions, invites, limits, near_tie, same_word, selfservice, userdb
 from eltool.auth import (annotator_access, auth_gate, creator_access, csrf_gate, current_user,
                          require_admin, session_access, session_owner_access)
 from api import auth_routes, review_routes
@@ -59,7 +59,7 @@ from eltool.llm_reranker import LLMRerankError, LLMReranker
 from eltool.outbound import ADMIN, OutboundPolicy, policy_for
 from eltool.metrics import metrics
 from eltool.session import (
-    input_copy_path, list_sessions, output_csv_path, output_snapshot_path,
+    ai_answers_path, input_copy_path, list_sessions, output_csv_path, output_snapshot_path,
     reflection_path, session_config_path, session_dir,
 )
 from eltool.store import (
@@ -1147,6 +1147,9 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
     sugs = session_suggestions(name, cfg, df)
     suggestion = suggestion_payload(
         sugs.get(idx), unsure_cut(sugs, cfg.check_unsure_quantile), cfg)
+    if suggestion is not None and suggestion["near_tie"]:
+        suggestion["ai"] = near_tie.ai_info(
+            name, idx, suggestion["id"], near_tie.AiAnswerStore(ai_answers_path(name)))
 
     return {
         "idx": idx,
@@ -1334,7 +1337,14 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
     sug = session_suggestions(name, cfg, df).get(idx) if _suggestion_cols_on(cfg) else None
     if sug is not None and suggestion_payload(sug, None, cfg) is None:
         sug = None    # not shown to the person, so not recorded and not a reference
-    provenance = _provenance_for(cfg, req, sug=sug)
+    answer = (near_tie.AiAnswerStore(ai_answers_path(name)).get(idx)
+              if sug is not None else None)
+    if answer is not None and answer.status != "ready":
+        answer = None     # only a stored pick is recorded, and only it is a reference
+    provenance = _provenance_for(
+        cfg, req, sug=sug,
+        ai_final=near_tie.final_pick(sug.suggested_id, answer.ai_pick) if answer else None,
+        ai_pick=answer.ai_pick if answer else "")
     panels = fb.format_panels(req.panels) if cfg.collect_feedback else None
     with _WRITE_LOCK, _decision_log(user) as tx:   # atomic read-modify-write
         out_df = init_output(out_path, df, [k.name for k in cfg.kbs], who,
@@ -2229,6 +2239,49 @@ def document_mentions(name: str, idx: int = -1, doc_id: str = "",
             "selected": {kb: str(out_df.at[i, kb] or "") for kb in kb_names},
         })
     return {"doc_id": doc_id, "kb_names": kb_names, "mentions": mentions}
+
+
+class AskAiRequest(BaseModel):
+    idx: int
+
+
+def _asks_live_model(cfg: SessionConfig) -> bool:
+    """The session asks its model on near ties (spec 5.10): never in C1, and
+    only through the OpenAI-compatible provider."""
+    return bool(cfg.near_tie_llm and cfg.study_condition != "C1"
+                and cfg.llm_provider == "openai")
+
+
+@app.post("/api/sessions/{name}/documents/ask-ai")
+def ask_ai(name: str, req: AskAiRequest, user=Depends(annotator_access)):
+    """Ask the session's model, in the background, about the near-tie rows of
+    the document of row ``idx`` that have no answer yet. Returns at once: the
+    rows queued now, and the document's near-tie rows still waiting."""
+    cfg = _load_cfg(name)
+    if not _asks_live_model(cfg):
+        return {"asked": [], "pending": []}
+    df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
+    if not 0 <= req.idx < len(df):
+        raise HTTPException(404, "Row index out of range")
+    rows = [req.idx]
+    if cfg.doc_id_col:
+        doc_id = str(df.iloc[req.idx].get(cfg.doc_id_col, "")).strip()
+        if doc_id:
+            rows = df.index[df[cfg.doc_id_col].astype(str).str.strip() == doc_id].tolist()
+    sugs = session_suggestions(name, cfg, df)
+    near = [sugs[i] for i in rows
+            if i in sugs and (suggestion_payload(sugs[i], None, cfg) or {}).get("near_tie")]
+    # a self-service session's policy: its own key and limits, never the server's
+    policy = policy_for(name)
+
+    def client() -> LLMReranker:
+        return _get_reranker(cfg.llm_model, cfg.llm_top_n, cfg.llm_prompt, cfg.llm_api_key,
+                             provider=cfg.llm_provider, base_url=cfg.llm_base_url,
+                             policy=policy)
+
+    asker = near_tie.asker_for(name)
+    asked = asker.ask(near, near_tie.AiAnswerStore(ai_answers_path(name)), client)
+    return {"asked": asked, "pending": [s.row_idx for s in near if asker.is_pending(s.row_idx)]}
 
 
 # ── KB test ───────────────────────────────────────────────────────────────────
