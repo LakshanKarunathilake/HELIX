@@ -85,6 +85,12 @@ class LLMRerankError(RuntimeError):
         self.public = public
 
 
+class LLMRequestNotSent(LLMRerankError):
+    """Refused here before anything was sent (no free model slot, or a call
+    limit reached): the model was not asked, so a caller may ask again later.
+    Same text as before; still an ``LLMRerankError`` for every other caller."""
+
+
 # ── reply size cap (self-service sessions) ───────────────────────────────────
 
 class ReplyRefused(Exception):
@@ -522,15 +528,18 @@ class LLMReranker:
     def _guarded(self, send: Callable[[], dict[str, Any]], seconds: float) -> dict[str, Any]:
         """Run ``send`` (one model request) under the slots, the limits, the
         strict deadline of ``seconds`` and the refusal handling every request
-        shares."""
+        shares. A refusal before ``send`` runs is an ``LLMRequestNotSent``."""
+        sending = False
         try:
             with limits.outbound_call(self.policy):
                 # self-service sessions have their own slots, so they can never
                 # make an admin session's model look busy (nor the reverse)
                 slots = limits.self_llm_semaphore() if self.policy.strict else _LLM_SLOTS
                 if not slots.acquire(timeout=LLM_QUEUE_SECONDS):
-                    raise LLMRerankError("The model is busy with other requests — try again shortly.",
-                                        public=True)
+                    raise LLMRequestNotSent(
+                        "The model is busy with other requests — try again shortly.",
+                        public=True)
+                sending = True
                 try:
                     if not self.policy.strict:
                         return send()
@@ -545,7 +554,7 @@ class LLMReranker:
                 finally:
                     slots.release()
         except limits.LimitExceeded as e:
-            raise LLMRerankError(str(e), public=True) from e
+            raise (LLMRerankError if sending else LLMRequestNotSent)(str(e), public=True) from e
         except LLMRerankError as e:
             refused = _refusal(e)
             if refused is not None:

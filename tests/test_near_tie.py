@@ -304,11 +304,65 @@ def test_failure_is_unavailable_and_retried_at_most_three_times(tmp_path, monkey
     assert asked == [[0, 2], [0, 2], [0, 2], []]
     assert stand.rows_seen().count(0) == 3
     r = _row(client, 0)
-    assert r.json()["suggestion"]["ai"]["status"] == "unavailable"
-    assert SECRET not in r.text and "500" not in r.text
-    assert SECRET not in (sdir / "ai_answers.csv").read_text()
+    assert r.json()["suggestion"]["ai"] == {"status": "unavailable", "pick": "",
+                                            "rationale": "", "final_pick": ""}
+    # neither the stand-in's text nor the SDK's ("Error code: 500 - ...")
+    assert SECRET not in r.text and "Error code" not in r.text
+    stored_text = (sdir / "ai_answers.csv").read_text()
+    assert SECRET not in stored_text and "Error code" not in stored_text
     stored = pd.read_csv(sdir / "ai_answers.csv", dtype=str, keep_default_na=False)
     assert stored.set_index("row_idx").loc["0", "attempts"] == "3"
+
+
+def test_refusal_before_sending_uses_no_attempt(tmp_path, monkeypatch, stand):
+    from eltool import llm_reranker
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(llm_reranker, "_LLM_SLOTS", slots)
+    monkeypatch.setattr(llm_reranker, "LLM_QUEUE_SECONDS", 0.05)
+    client, sdir = _setup(tmp_path, monkeypatch, stand)
+    assert slots.acquire(timeout=1)          # the only model slot is taken elsewhere
+    try:
+        assert _ask(client, 0)["asked"] == [0, 2]
+        assert [a["status"] for a in _settled(client, 0, 2)] == ["none", "none"]
+        assert stand.bodies == []
+        assert not (sdir / "ai_answers.csv").exists()     # no attempt stored
+    finally:
+        slots.release()
+    assert _ask(client, 0)["asked"] == [0, 2]             # asked again, now sent
+    assert [a["status"] for a in _settled(client, 0, 2)] == ["ready", "ready"]
+    stored = pd.read_csv(sdir / "ai_answers.csv", dtype=str, keep_default_na=False)
+    assert stored["attempts"].tolist() == ["1", "1"]
+    assert sorted(stand.rows_seen()) == [0, 2]
+
+
+def test_refusals_before_sending_keep_their_text(monkeypatch):
+    """The rank path's errors are unchanged: same text, still LLMRerankError."""
+    from contextlib import contextmanager
+    from eltool import limits, llm_reranker
+    rr = LLMReranker(provider="openai", model="m", api_key="k",
+                     base_url="http://127.0.0.1:9/v1")
+    sent = []
+    monkeypatch.setattr(rr, "_send_prepared", lambda *a: sent.append(a) or {})
+
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(llm_reranker, "_LLM_SLOTS", slots)
+    monkeypatch.setattr(llm_reranker, "LLM_QUEUE_SECONDS", 0.01)
+    slots.acquire()
+    with pytest.raises(llm_reranker.LLMRequestNotSent) as e:
+        rr.ask_prepared("s", "u", SCHEMA)
+    assert isinstance(e.value, LLMRerankError) and e.value.public
+    assert str(e.value) == "The model is busy with other requests — try again shortly."
+    slots.release()
+
+    @contextmanager
+    def refused(policy):
+        raise limits.LimitExceeded(limits.TOO_MANY_CALLS)
+        yield
+    monkeypatch.setattr(limits, "outbound_call", refused)
+    with pytest.raises(llm_reranker.LLMRequestNotSent) as e:
+        rr.ask_prepared("s", "u", SCHEMA)
+    assert str(e.value) == limits.TOO_MANY_CALLS and e.value.public
+    assert sent == []
 
 
 @pytest.mark.parametrize("extra", [{"study_condition": "C1"}, {"near_tie_llm": False},

@@ -5,7 +5,9 @@ the session's model is asked the prepared round-2 question for that mention, in
 the background: the annotator never waits for it. Answers live in one file per
 session (``ai_answers.csv``), shared by all annotators. A failed question is
 stored as ``unavailable`` and asked again on a later document open, at most
-``MAX_ATTEMPTS`` times in all. The error text goes to the server log only.
+``MAX_ATTEMPTS`` times in all. A question refused here before it is sent (no
+free model slot, a call limit) uses no attempt and is not stored: a later
+document open asks it again. The error text goes to the server log only.
 """
 from __future__ import annotations
 
@@ -21,13 +23,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from eltool.llm_reranker import LLMRequestNotSent
 from eltool.session import ai_answers_path
 
 logger = logging.getLogger(__name__)
 
 NIL = "NIL"
 MAX_CONCURRENT = 2        # model requests at a time per session
-MAX_ATTEMPTS = 3          # per row, failures included
+MAX_ATTEMPTS = 3          # per row: requests sent, failures included
 TIMEOUT_SECONDS = 60.0    # per request
 
 
@@ -245,6 +248,12 @@ class NearTieAsker:
                     ai_rationale=_text(args.get("rationale")), model=model,
                     asked_at=asked_at, ms=int((time.monotonic() - t0) * 1000),
                     attempts=prior + 1)
+            except LLMRequestNotSent as e:
+                # refused here (no free slot, a limit): the model was not asked,
+                # so no attempt is used and the row stays as it was
+                logger.warning("Near-tie question for row %d of %s not sent: %s",
+                               s.row_idx, self.label, e)
+                answer = None
             except Exception as e:
                 # the reason is for the server log only, never the file or a reply
                 logger.warning("Near-tie question for row %d of %s failed: %s",
@@ -253,12 +262,13 @@ class NearTieAsker:
                     row_idx=s.row_idx, status="unavailable", model=model,
                     asked_at=asked_at, ms=int((time.monotonic() - t0) * 1000),
                     attempts=prior + 1)
-            store.put(answer)
+            if answer is not None:
+                store.put(answer)
         except Exception:
             logger.exception("Near-tie answer for row %d of %s was not stored",
                              s.row_idx, self.label)
         finally:
-            # after the answer is stored, so the row never reads as unasked
+            # after any answer is stored, so an answered row never reads as unasked
             with self._lock:
                 self.in_flight.discard(s.row_idx)
 
