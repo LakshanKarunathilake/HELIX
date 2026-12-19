@@ -163,6 +163,41 @@ class SessionConfig(BaseModel):
     # only works the review/spotcheck queue. See eltool/review.py.
     review_mode: bool = False
     review_spotcheck_rate: float = 0.1
+    # Annotation flow v2. A prepared-suggestions file (a plain file name inside
+    # the session folder); same-word filling inside a document; the required
+    # end-of-document check and its "unsure" quantile; and a live model answer
+    # on near ties (margin on the retrieval score). Admin-only: none of these
+    # is in selfservice.ALLOWED_FIELDS.
+    suggestions_file: str | None = None
+    same_word_fill: Literal["skip", "off"] = "skip"
+    document_check: bool = True
+    check_unsure_quantile: float = 0.25
+    near_tie_llm: bool = False
+    near_tie_margin: float = 0.1
+
+    @field_validator("suggestions_file")
+    @classmethod
+    def _plain_file_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        if ("/" in v or "\\" in v or v in (".", "..") or v.startswith(".")
+                or not v.strip()):
+            raise ValueError("suggestions_file must be a plain file name.")
+        return v
+
+    @field_validator("check_unsure_quantile")
+    @classmethod
+    def _quantile_range(cls, v: float) -> float:
+        if not 0 <= v <= 1:
+            raise ValueError("check_unsure_quantile must be between 0 and 1.")
+        return v
+
+    @field_validator("near_tie_margin")
+    @classmethod
+    def _margin_range(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError("near_tie_margin must be >= 0.")
+        return v
 
     @field_validator("session_name")
     @classmethod

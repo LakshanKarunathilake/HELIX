@@ -37,6 +37,25 @@ def reflection_path(name: str, user_id: int | None = None) -> Path:
     return session_dir(name) / f"reflection.{int(user_id)}.json"
 
 
+def checks_path(name: str, user_id: int | None) -> Path:
+    """End-of-document check record: ``checks/<user_id>.csv``, or ``checks/shared.csv``
+    when sign-in is off. Kept out of the layer folder so nothing lists it as a layer."""
+    leaf = "shared" if user_id is None else str(int(user_id))
+    return session_dir(name) / "checks" / f"{leaf}.csv"
+
+
+def ai_answers_path(name: str) -> Path:
+    """Live model answers on near ties, one file per session."""
+    return session_dir(name) / "ai_answers.csv"
+
+
+def suggestions_path(name: str, cfg) -> Path | None:
+    """The prepared-suggestions file named in the session config, if any."""
+    if not cfg.suggestions_file:
+        return None
+    return session_dir(name) / cfg.suggestions_file
+
+
 def input_copy_path(name: str, original_name: str) -> Path:
     return session_dir(name) / f"input_{original_name}"
 
