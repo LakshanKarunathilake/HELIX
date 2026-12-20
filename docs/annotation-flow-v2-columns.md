@@ -10,14 +10,31 @@ With `same_word_fill` on, saving the first mention of a word in a document can
 copy the pick to the other mentions of that word in the same document. A copy is
 called a fill. A fill is not a decision by the annotator.
 
+A save fills only when all of these hold (`save_row` in `api/main.py`, with
+`eltool/same_word.py`):
+
+- `same_word_fill` is not `off` and the session has a `doc_id_col`;
+- the session has exactly one KB;
+- the request asks for it (`fill_same_word`, sent by the new view; the old view
+  never sends it);
+- the saved row is a head: the first row, in row order, of its document with that
+  word (same text after lower-casing and turning runs of non-alphanumerics into
+  one space; rows with an empty document id or word are their own head);
+- the saved value is not empty.
+
+Then each repeat of the head (`same_word.repeats`) is written if `fill_targets`
+allows it: its KB value is empty, or it was itself filled (`_filled_from` set).
+A row a person saved, an Auto-match row and a row saved before this build are
+never written.
+
 ### Output column `_filled_from`
 
 Defined as `FILLED_FROM_COL` in `eltool/store.py`. It exists in the output layer
-only when `same_word_fill` is on.
+only when `same_word_fill` is not `off` and the session has a `doc_id_col`.
 
 | Value | Meaning |
 |---|---|
-| row index (text) | The row was filled. The number is the row index of the head, the mention whose pick was copied. |
+| row index (text) | The row was filled. The number is the 0-based row index of the head, the mention whose pick was copied. |
 | empty | The row was not filled, or a person has since decided it. |
 
 When a fill is written, `save_row` in `api/main.py` also writes the KB value, the
@@ -25,8 +42,8 @@ When a fill is written, `save_row` in `api/main.py` also writes the KB value, th
 `_method`, `_elapsed_ms`, `_selected_rank`, `_top1_id` or `_revisions`.
 
 A person saving a filled row with a changed value, or with a split, clears
-`_filled_from`. Saving a filled row with the same value changes nothing and
-writes no log entry.
+`_filled_from` in the same write that stores the value. Saving a filled row with
+the same value changes nothing and writes no log entry.
 
 Each fill is written to the decision log with actor `auto_annotate`, action
 `batch` and method `same_word`.
@@ -41,11 +58,32 @@ row's first save.
 |---|---|
 | `_suggested_id` | The prepared suggestion's `suggested_id` that was shown. |
 | `_suggestion_source` | The suggestion's `source` value. |
-| `_ai_status` | The live-answer state the screen showed at save: `none`, `pending`, `ready` or `unavailable`. Any other value is stored as empty. |
-| `_ai_pick` | The model's pick for the row, if it had answered. |
+| `_ai_status` | The live answer's state when the mention opened, sent by the screen (see below). Any other value is stored as empty. |
+| `_ai_pick` | The model's stored pick for the row at the time of the save, if it had answered (`ready`). |
+
+`_ai_status` values:
+
+| Value | Meaning |
+|---|---|
+| `none` | When the mention opened, the model had not been asked about the row (or a busy server did not take it), and no answer was shown before the save. |
+| `pending` | When the mention opened, the question was queued or being asked ("AI is checking…"), and no answer was shown before the save. |
+| `ready` | The answer was ready when the mention opened, so it was shown from the start (on the mention screen, its final pick is what was pre-selected). |
+| `unavailable` | When the mention opened, the model could not be reached ("The AI could not be reached; the ranker's suggestion stands."), and no answer was shown before the save. |
+| `ready_late` | The answer was not ready when the mention opened (`none`, `pending` or `unavailable`) but arrived and was shown on screen, with "Use this" when it differed, before the save. On the mention screen the pre-selection stayed the rankers' pick. |
+| empty | No AI note on the row (not a near tie, no prepared file, C1), or a save from the old view. |
+
+The mention screen and the document check send it the same way. Whether the
+annotator saw the model's answer before deciding: `_ai_status` is
+`ready` or `ready_late`. Do not infer it from `_ai_pick`: that is the stored
+answer at the time of the save, and it is filled in also when the answer arrived
+after the screen last asked for it (it polls every 3 seconds), so the person
+never saw it.
 
 A suggestion is recorded only if it was shown. The columns are empty for
-condition C1 and when auto-select is off.
+condition C1 and when auto-select is off. A save from the old view (`/v1`, which
+shows neither the suggestion nor the AI answer and sends no `preselected_id`)
+records no `_suggested_id`, `_suggestion_source` or `_ai_pick`; the new view
+always sends `preselected_id` (empty when nothing was pre-selected).
 
 ## `ai_answers.csv`
 
@@ -118,12 +156,15 @@ not match the input gives no suggestions and is logged.
 | `llm_request` | no | JSON object with `system` (string), `user` (string), `ids` (non-empty list of strings) and `schema` (object). |
 | `source` | no | Where the suggestion came from. It is copied to `_suggestion_source`. |
 
-## How `summarise` treats filled rows
+## How the analysis treats filled rows
 
 `summarise(df, kb_col)` in `eval/analyze_study.py` takes a row as filled when its
 `_filled_from` is non-empty (the column is optional). After the debug-gold
 exclusion, filled rows are removed from every decision metric: `n`, accuracies,
-times, ranks, revisit rate and `methods`. Each condition entry also holds:
+times, ranks, revisit rate and `methods`. `compare_human_ai` (the paired
+human-vs-AI comparison) leaves filled rows out of the human side in the same way,
+so they count neither in `n` nor in `ai_missing`. Each `summarise` condition
+entry also holds:
 
 | Key | Content |
 |---|---|
