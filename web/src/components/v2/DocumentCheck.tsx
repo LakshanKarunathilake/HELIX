@@ -391,6 +391,10 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
         preselectedId: o.shownPick,
         // ready_late: not ready when shown first, but the answer is on the panel now
         aiStatusShown: aiStatusForSave(o.aiStatus, showAi && ai?.status === 'ready'),
+        trigger: 'document_check',
+        // the list on this panel, when its search has answered (no wait is measured here)
+        search: candQ.isSuccess || candQ.isError
+          ? { failed: candQ.isError || !!cands?.error } : undefined,
       }), { fill_same_word: cfg.same_word_fill !== 'off', ...(o.split ? { split: true } : {}) })
     } catch (e) {
       setNote(message(e) || 'Could not save this mention')

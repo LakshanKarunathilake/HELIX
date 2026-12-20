@@ -221,7 +221,8 @@ export type RowProvenance = {
   top1_id?: string
   user_interacted?: boolean  // the selection was changed on this visit
   manual_entry?: boolean
-  trigger?: 'next' | 'prev' | 'countdown' | 'document_view'   // what saved the row
+  // what saved the row; the new view sends next, countdown or document_check
+  trigger?: 'next' | 'prev' | 'countdown' | 'document_view' | 'document_check'
   candidates?: ShownCandidate[]   // [] = the search found nothing or failed
   search_ms?: number        // wait until the list arrived, part of elapsed_ms
   search_failed?: boolean

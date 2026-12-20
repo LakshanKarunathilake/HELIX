@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { aiStatusForSave, buildProvenance, parseIds } from '@/lib/provenance'
+import { aiStatusForSave, buildProvenance, parseIds, type ProvenanceInput } from '@/lib/provenance'
 import type { Candidate } from '@/types'
 
 const cand = (id: string): Candidate => ({
@@ -24,6 +24,24 @@ describe('buildProvenance', () => {
       elapsed_ms: 1235, selected_rank: 2, top1_id: 'A', user_interacted: true, manual_entry: false,
       panels: ['definition'], preselected_id: 'A', ai_status_shown: 'ready',
     })
+  })
+
+  it('adds the trigger, the list shown with the search, and time away when given', () => {
+    const base: ProvenanceInput = { selection: 'A', interacted: false, dense: [cand('A'), cand('B')],
+                                    elapsedMs: 5, manualEntry: false, panels: [], preselectedId: 'A' }
+    expect(buildProvenance({ ...base, panels: [], trigger: 'next', search: { ms: 812.4, failed: false },
+                             awayMs: 1500.6 })).toMatchObject({
+      trigger: 'next', candidates: [{ id: 'A', score: 1 }, { id: 'B', score: 1 }],
+      search_ms: 812, search_failed: false, away_ms: 1501,
+    })
+    // a failed search reports the empty list it left; no wait measured, none sent
+    const failed = buildProvenance({ ...base, panels: [], dense: [], trigger: 'document_check',
+                                     search: { failed: true } })
+    expect(failed).toMatchObject({ trigger: 'document_check', candidates: [], search_failed: true })
+    expect('search_ms' in failed).toBe(false)
+    // no search answer yet: no list is reported at all
+    const none = buildProvenance({ ...base, panels: [] })
+    for (const k of ['trigger', 'candidates', 'search_failed', 'away_ms']) expect(k in none).toBe(false)
   })
 
   it('has no rank for NIL or an id outside the list, and no AI status when none was shown', () => {
