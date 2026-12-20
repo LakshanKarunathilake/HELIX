@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { X, AlertTriangle, CheckCircle2, Loader2, Ban, Zap, Undo2 } from 'lucide-react'
 import * as api from '@/api/client'
 import { CandidateCard } from './CandidateCard'
@@ -13,7 +13,7 @@ interface Props {
   onChanged?: () => void  // called after any selection change so the parent can refresh
 }
 
-type KBCands = { dense: Candidate[]; lexical: Candidate[] }
+type KBCands = { dense: Candidate[]; lexical: Candidate[]; error?: string | null }
 
 /**
  * Level-2 document negotiation. Shows every mention of a document, the graph of
@@ -103,7 +103,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
     await Promise.all(mentions.map(async m => {
       if (cache[m.idx]) return
       const r = await api.getCandidates(sessionName, m.label, kb.name, kb.enable_dense ?? true, kb.enable_lexical ?? false, null)
-      cache[m.idx] = { dense: r.dense, lexical: r.lexical }
+      cache[m.idx] = { dense: r.dense, lexical: r.lexical, error: r.error }
     }))
     setCands(cache)
     const candCuis = new Set<string>()
@@ -129,23 +129,41 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
   const isolatedCount = mentions.filter(m => statusOf(m.idx) === 'isolated').length
 
   // ── switching a selection ────────────────────────────────────────────────
+  const openedAt = useRef(performance.now())   // when the active mention was opened
+  const saving = useRef<Promise<unknown>>(Promise.resolve())   // closing waits for the last save
   const openMention = useCallback((idx: number) => {
+    if (idx !== activeIdx) openedAt.current = performance.now()
     setActiveIdx(idx)
     if (cands[idx]) return
     const m = mentions.find(x => x.idx === idx)
     if (!m) return
     setLoadingCands(true)
     api.getCandidates(sessionName, m.label, kb.name, kb.enable_dense ?? true, kb.enable_lexical ?? false, null)
-      .then(r => setCands(prev => ({ ...prev, [idx]: { dense: r.dense, lexical: r.lexical } })))
+      .then(r => setCands(prev => ({ ...prev, [idx]: { dense: r.dense, lexical: r.lexical, error: r.error } })))
       .finally(() => setLoadingCands(false))
-  }, [cands, mentions, sessionName, kb])
+  }, [activeIdx, cands, mentions, sessionName, kb])
 
   const switchTo = useCallback(async (idx: number, id: string) => {
     setSelected(prev => ({ ...prev, [idx]: id }))
     setUndoState(null)   // a manual edit invalidates the auto-match undo snapshot
-    await api.saveRow(sessionName, idx, { [kb.name]: id }, '')  // manual/graph → not LLM
-    onChanged?.()
-  }, [sessionName, kb.name, onChanged])
+    // A person chose this here: send what they saw, as the Annotate page does.
+    const shown = cands[idx]?.dense
+    const rank = shown?.findIndex(c => c.id === id) ?? -1
+    const elapsed = Math.round(performance.now() - openedAt.current)
+    openedAt.current = performance.now()
+    const save = api.saveRow(sessionName, idx, { [kb.name]: id }, '', {   // manual/graph → not LLM
+      elapsed_ms: elapsed,
+      selected_rank: rank >= 0 ? rank + 1 : null,
+      top1_id: shown?.[0]?.id ?? '',
+      user_interacted: true,
+      trigger: 'document_view',
+      candidates: shown && api.shownList(shown),
+      search_failed: shown && !!cands[idx].error,
+      panels: ['document_review'],
+    }).then(() => onChanged?.())
+    saving.current = save.catch(() => {})
+    await save
+  }, [cands, sessionName, kb.name, onChanged])
 
   // ── one-click: maximise graph connections across the document ─────────────
   const autoMatch = useCallback(async () => {
@@ -163,7 +181,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
       // previously dropped rows and corrupted the progress count.
       if (changes.length) {
         await api.saveRowsBatch(sessionName, changes.map(([i, cui]) => ({
-          idx: +i, annotations: { [kb.name]: cui }, llm_used: '',
+          idx: +i, annotations: { [kb.name]: cui }, llm_used: '', candidates: r.retrieved?.[i],
         })))
       }
       onChanged?.()
@@ -226,7 +244,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
           <div className="ml-auto flex items-center gap-2">
             {undoState && !optimizing && (
               <button
-                onClick={undoAutoMatch}
+                onClick={() => { saving.current = undoAutoMatch() }}
                 className="btn-secondary text-xs py-1.5"
                 title="Undo the last auto-match and restore the previous selections"
               >
@@ -244,7 +262,12 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
                 : <><Zap className="w-3.5 h-3.5" /> Auto-match (maximise connections)</>}
             </button>
           </div>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-700">
+          <button
+            onClick={async () => { await saving.current; onClose() }}
+            disabled={optimizing}
+            aria-label="Close document review"
+            className="text-gray-400 hover:text-gray-700 disabled:opacity-40"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -339,6 +362,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
                     </div>
                   ) : (
                     <div className="space-y-2">
+                      {activeCands?.error && <p className="text-sm text-amber-700">{activeCands.error}</p>}
                       {[...(activeCands?.dense ?? []), ...(activeCands?.lexical ?? [])].map((c, j) => (
                         <CandidateCard
                           key={c.id + j}

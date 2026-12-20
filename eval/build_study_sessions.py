@@ -270,8 +270,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--prefix", default="study")
     ap.add_argument("--seed", type=int, default=20260906)
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--feedback", action="store_true",
-                    help="prompt for hint + confidence after every decision (Annotation Guide Sec. 8)")
+    ap.add_argument("--feedback", action=argparse.BooleanOptionalAction, default=True,
+                    help="ask for the main reason and the confidence after every decision and "
+                         "record the panels opened (Annotation Guide Sec. 8)")
     ap.add_argument("--debug", action="store_true",
                     help="also build a debug-gold session with the answers VISIBLE")
     ap.add_argument("--dev-size", type=int, default=0,

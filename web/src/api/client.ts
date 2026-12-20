@@ -209,12 +209,24 @@ export const getRow = (name: string, idx: number) =>
 // Raw signals for the pilot study. The server derives the method label and
 // stamps the condition, so nothing here can mislabel an arm; ignored entirely
 // for sessions with no study_condition set.
+export type ShownCandidate = { id: string; score: number | null }
+
+/** The list on screen, as the server stores it (it takes at most 200). */
+export const shownList = (list: { id: string; score?: number | null }[]): ShownCandidate[] =>
+  list.slice(0, 200).map(c => ({ id: c.id, score: c.score ?? null }))
+
 export type RowProvenance = {
   elapsed_ms?: number
   selected_rank?: number | null
   top1_id?: string
-  user_interacted?: boolean
+  user_interacted?: boolean  // the selection was changed on this visit
   manual_entry?: boolean
+  trigger?: 'next' | 'prev' | 'countdown' | 'document_view'   // what saved the row
+  candidates?: ShownCandidate[]   // [] = the search found nothing or failed
+  search_ms?: number        // wait until the list arrived, part of elapsed_ms
+  search_failed?: boolean
+  away_ms?: number          // page hidden or out of focus, part of elapsed_ms
+  document_view_ms?: number // document view open, part of elapsed_ms
   panels?: PanelName[]      // feedback sessions only; frozen on first save
   llm_id?: string           // the LLM pick shown on the row (C4); frozen on first save
   llm_confidence?: number
@@ -261,7 +273,8 @@ export const saveReflection = (name: string, ranking: string[], comment: string)
 
 export const saveRowsBatch = (
   name: string,
-  updates: { idx: number; annotations: Record<string, string>; llm_used?: string }[],
+  updates: { idx: number; annotations: Record<string, string>; llm_used?: string
+             candidates?: ShownCandidate[] }[],
 ) =>
   req<{ ok: boolean; written: number }>(`/sessions/${name}/rows/batch`, {
     method: 'POST',
@@ -271,6 +284,11 @@ export const saveRowsBatch = (
 
 // ── candidates ────────────────────────────────────────────────────────────────
 
+// An empty list must not read as "no concept fits" when the search server is down.
+const SEARCH_FAILED = 'The search server did not answer, so its candidates are missing. '
+  + 'This does not mean that no concept fits.'
+
+/** `error` is set when the search failed, so its list is missing rather than empty. */
 export const getCandidates = (
   name: string,
   label: string,
@@ -280,7 +298,7 @@ export const getCandidates = (
   context?: string | null,
 ) =>
   req<{ dense_candidates: Candidate[]; lexical_candidates: Candidate[]; llm: LLMRerank | null
-         error?: string | null }>(
+         error?: string | null; retrieval_errors?: { dense?: string | null } }>(
     `/sessions/${name}/candidates`,
     {
       method: 'POST',
@@ -292,7 +310,7 @@ export const getCandidates = (
       }),
     },
   ).then(r => ({ dense: r.dense_candidates, lexical: r.lexical_candidates, llm: r.llm,
-                 error: r.error ?? null }))
+                 error: r.error ?? (r.retrieval_errors?.dense ? SEARCH_FAILED : null) }))
 
 // ── entity lookup (manual id entry) ───────────────────────────────────────────
 
@@ -352,6 +370,7 @@ export const optimizeDocument = (name: string, idx: number, kb_name: string) =>
     edges_after: number
     changed: number
     kept_saved?: number      // saved annotations the server left untouched
+    retrieved?: Record<string, ShownCandidate[]>   // study sessions: the lists it chose from
     enabled: boolean
     error?: string
   }>(`/sessions/${name}/graph/optimize`, {

@@ -22,7 +22,7 @@ import uuid
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import pandas as pd
 import requests
@@ -63,8 +63,9 @@ from eltool.session import (
 )
 from eltool.store import (
     ANNOTATOR_COL, CONFIDENCE_COL, HINT_COL, LLM_COL, MAX_CELL_CHARS, ROUTE_COL, copy_csv,
-    detect_delimiter, find_resume_index, init_output, load_input, load_output, next_revision,
-    save_output, spreadsheet_safe_cell, write_feedback, write_row,
+    AUTO_MATCH_COL, detect_delimiter, find_resume_index, format_candidates, human_decided,
+    init_output, load_input, load_output, next_revision, save_output, spreadsheet_safe_cell,
+    stamp_script, write_feedback, write_row,
 )
 
 # Request size limits. A saved value is limited to MAX_CELL_CHARS (eltool.store).
@@ -1162,10 +1163,24 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
     }
 
 
+class ShownCandidate(BaseModel):
+    id: Cell
+    score: float | None = None
+
+
+ShownCandidates = Annotated[list[ShownCandidate], Field(max_length=200)]
+
+
+def _shown(candidates: list[ShownCandidate] | None) -> list[tuple[str, float | None]] | None:
+    return None if candidates is None else [(c.id, c.score) for c in candidates]
+
+
 class BatchUpdate(BaseModel):
     idx: int
     annotations: dict[str, Cell]
     llm_used: Cell | None = None
+    # Study sessions: the search results Auto-match chose from (``retrieved`` of /graph/optimize).
+    candidates: ShownCandidates | None = None
 
 
 class BatchAnnotateRequest(BaseModel):
@@ -1189,7 +1204,7 @@ def save_rows_batch(name: str, req: BatchAnnotateRequest, user=Depends(annotator
             _check_annotations(u.annotations, kb_names)
     with _WRITE_LOCK, metrics.timer("write.batch", name, rows=len(req.updates)), \
             _decision_log(user) as tx:
-        out_df = init_output(out_path, df, kb_names, who)
+        out_df = _init_layer(cfg, out_path, df, who)
         for u in req.updates:
             if u.idx < 0 or u.idx >= n or _ai_accepted(cfg, out_df, u.idx):
                 continue
@@ -1202,6 +1217,7 @@ def save_rows_batch(name: str, req: BatchAnnotateRequest, user=Depends(annotator
                 out_df.at[u.idx, LLM_COL] = u.llm_used
             for kb, val in u.annotations.items():
                 out_df.at[u.idx, kb] = val
+            _stamp_script(cfg, out_df, u.idx, "auto_match", _shown(u.candidates))
         save_output(out_path, out_df)   # single write
     return {"ok": True, "written": len(req.updates)}
 
@@ -1217,6 +1233,12 @@ class AnnotateRequest(BaseModel):
     top1_id: Cell | None = None         # what retrieval ranked first
     user_interacted: bool = False       # annotator touched the UI before commit
     manual_entry: bool = False          # id typed by hand rather than picked
+    trigger: Literal["next", "prev", "countdown", "document_view"] | None = None
+    candidates: ShownCandidates | None = None   # the list on screen; None = not reported
+    search_ms: int | None = None        # wait until that list arrived
+    search_failed: bool | None = None
+    away_ms: int | None = None          # page hidden or not in focus during the row
+    document_view_ms: int | None = None
     panels: list[str] | None = None     # UI panels opened on the row (feedback sessions)
     # What the LLM banner showed (C4). None = nothing shown (cache miss / error).
     llm_id: Cell | None = None
@@ -1233,10 +1255,32 @@ def _records_llm(cfg) -> bool:
     return bool(cfg.study_condition and cfg.enable_llm_rerank)
 
 
+def _records_study(cfg) -> bool:
+    """Annotation study sessions record who decided and what was shown (STUDY_COLS). Review
+    sessions (mode C) have their own routes and columns, also when they name a condition."""
+    return bool(cfg.study_condition and not cfg.review_mode)
+
+
 def _records_provenance(cfg) -> bool:
     """Study sessions and review-mode (mode C) sessions log per-row provenance;
     review sessions need human time and method to measure the queue."""
     return bool(cfg.study_condition or cfg.review_mode)
+
+
+def _init_layer(cfg, out_path: Path, df: pd.DataFrame, who: str) -> pd.DataFrame:
+    """``init_output`` with the optional columns this session records. Hold the write lock."""
+    return init_output(out_path, df, [k.name for k in cfg.kbs], who,
+                       provenance=_records_provenance(cfg), feedback=cfg.collect_feedback,
+                       llm=_records_llm(cfg), study=_records_study(cfg))
+
+
+def _stamp_script(cfg, out_df: pd.DataFrame, idx: int, method: str, candidates=None) -> None:
+    """Study sessions: a program, not the annotator, just set row ``idx`` of ``out_df``."""
+    if _records_study(cfg):
+        stamp_script(out_df, idx, method=method, condition=cfg.study_condition,
+                     value="|".join(v for k in sorted(k.name for k in cfg.kbs)
+                                    if (v := str(out_df.at[idx, k] or ""))),
+                     candidates=candidates, debug_gold=cfg.debug_show_gold)
 
 
 def _ai_accepted(cfg, out_df: pd.DataFrame, idx: int) -> bool:
@@ -1254,26 +1298,42 @@ _AI_WRITTEN_COLS = ("_llm_id", "_llm_confidence", "_llm_level", "_llm_label",
                     "_top1_id", "_rationale", "_route")
 
 
-def _provenance_for(cfg, req: AnnotateRequest) -> dict[str, str] | None:
-    """Build the provenance row for a study or review session (None for ordinary ones)."""
+def _provenance_for(cfg, req: AnnotateRequest, out_df: pd.DataFrame, idx: int
+                    ) -> dict[str, str] | None:
+    """Build the provenance row for a human save in a study or review session (None for
+    ordinary ones). ``out_df`` is the layer before this save."""
     if not _records_provenance(cfg):
         return None
     selected = "|".join(req.annotations[k] for k in sorted(req.annotations))
+    cell = lambda v: "" if v is None else str(int(v) if isinstance(v, bool) else v)  # noqa: E731
+    method = classify_method(
+        selected=selected,
+        top1_id=req.top1_id or "",
+        user_interacted=req.user_interacted,
+        manual_entry=req.manual_entry,
+        trigger=req.trigger or "",
+        auto_match_id=str(out_df.at[idx, AUTO_MATCH_COL] or "") if AUTO_MATCH_COL in out_df else "",
+        decided=human_decided(out_df, idx),
+    )
     return {
-        "_method": classify_method(
-            selected=selected,
-            top1_id=req.top1_id or "",
-            user_interacted=req.user_interacted,
-            manual_entry=req.manual_entry,
-        ),
-        "_elapsed_ms": "" if req.elapsed_ms is None else str(req.elapsed_ms),
-        "_selected_rank": "" if req.selected_rank is None else str(req.selected_rank),
+        "_method": method,
+        "_last_method": method,
+        "_elapsed_ms": cell(req.elapsed_ms),
+        "_selected_rank": cell(req.selected_rank),
         "_top1_id": req.top1_id or "",
         "_condition": cfg.study_condition or "REVIEW",
         "_debug_gold_shown": "1" if cfg.debug_show_gold else "0",
+        "_trigger": req.trigger or "",
+        "_first_id": selected,
+        "_first_saved_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+        "_candidates": format_candidates(_shown(req.candidates)),
+        "_search_ms": cell(req.search_ms),
+        "_search_failed": cell(req.search_failed),
+        "_away_ms": cell(req.away_ms),
+        "_docview_ms": cell(req.document_view_ms),
         **({
             "_llm_id": req.llm_id or "",
-            "_llm_confidence": "" if req.llm_confidence is None else str(req.llm_confidence),
+            "_llm_confidence": cell(req.llm_confidence),
         } if _records_llm(cfg) else {}),
     }
 
@@ -1288,14 +1348,13 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
         _check_annotations(req.annotations, [k.name for k in cfg.kbs])
     out_path = _out(name, user)
     who = _who(cfg, user)
-    provenance = _provenance_for(cfg, req)
-    panels = fb.format_panels(req.panels) if cfg.collect_feedback else None
+    script = req.auto and _records_study(cfg)   # a program's pick, stamped as one below
+    panels = fb.format_panels(req.panels) if cfg.collect_feedback and not script else None
     with _WRITE_LOCK, _decision_log(user) as tx:   # atomic read-modify-write
-        out_df = init_output(out_path, df, [k.name for k in cfg.kbs], who,
-                             provenance=_records_provenance(cfg),
-                             feedback=cfg.collect_feedback, llm=_records_llm(cfg))
+        out_df = _init_layer(cfg, out_path, df, who)
         if _ai_accepted(cfg, out_df, idx):
             raise HTTPException(409, AI_ACCEPTED_MSG)
+        provenance = None if script else _provenance_for(cfg, req, out_df, idx)
         if cfg.review_mode and provenance:
             # Mode C: the pre-annotation pass wrote these; the human's first save
             # must not replace them with the client's (usually empty) values.
@@ -1313,6 +1372,10 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
                    elapsed_ms=_int_or_none(prov.get("_elapsed_ms")),
                    selected_rank=_int_or_none(prov.get("_selected_rank")),
                    revision=next_revision(out_df, idx, provenance))
+        if script:
+            for kb, val in req.annotations.items():
+                out_df.at[idx, kb] = val
+            _stamp_script(cfg, out_df, idx, "auto_annotate", _shown(req.candidates))
         write_row(out_path, out_df, idx, who, req.annotations,
                   llm_used=req.llm_used, provenance=provenance, panels=panels)
     return {"ok": True}
@@ -1532,6 +1595,7 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
         entity_type = str(row.get(entity_type_col, "")).strip() if entity_type_col else ""
 
         new_annotations: dict[str, str] = {}
+        shown = None                  # the first KB's dense list, as the annotator would see it
         for kb_cfg in cfg.kbs:
             existing = str(out_df.at[idx, kb_cfg.name] or "").strip()
             if skip_annotated and existing:
@@ -1558,6 +1622,8 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
                 except Exception as e:
                     logger.warning("Lexical search failed KB '%s' row %d: %s", kb_cfg.name, idx, e)
 
+            if kb_cfg is cfg.kbs[0]:
+                shown = [(c.id, c.score) for c in dense_cands]
             best = _pick_best(dense_cands, lexical_cands, entity_type, threshold)
             if best:
                 new_annotations[kb_cfg.name] = best.id
@@ -1569,7 +1635,7 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
             # (no write, no log entry, so a human decision stays human).
             with _WRITE_LOCK, _decision_log(user) as tx:
                 _require_unchanged(name, cfg)
-                out_df = init_output(out_path, df, kb_names, who)
+                out_df = _init_layer(cfg, out_path, df, who)
                 now_done = all(str(out_df.at[idx, kb] or "").strip() for kb in kb_names)
                 if skip_annotated:
                     new_annotations = {kb: val for kb, val in new_annotations.items()
@@ -1582,6 +1648,9 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
                 if tx:
                     after, before = _row_states(out_df, idx, kb_names, new_annotations)
                     tx.add(name, idx, user.id, "auto_annotate", "auto", after, before)
+                for kb, val in new_annotations.items():
+                    out_df.at[idx, kb] = val
+                _stamp_script(cfg, out_df, idx, "auto_annotate", shown)
                 write_row(out_path, out_df, idx, who, new_annotations)
             annotated_count += 1
 
@@ -1976,6 +2045,9 @@ def _graph_optimize(name: str, req: GraphOptimizeRequest, user):
         fused = _retrieve_fused(kb_cfg, label, **pkw)
         mention_candidates.append((int(i), [(c.id, c.score) for c in fused[:top_n]]))
 
+    # Study sessions get the lists back, to store beside what Auto-match picks from them.
+    shown = {"retrieved": {str(i): [{"id": c, "score": s} for c, s in cands]
+                           for i, cands in mention_candidates}} if _records_study(cfg) else {}
     try:
         result = resolve_graph_client(cfg, _GRAPH_POOL, **pkw).optimize_selection(
             mention_candidates, fixed=fixed, pin_threshold=cfg.graph_pin_threshold,
@@ -1988,7 +2060,7 @@ def _graph_optimize(name: str, req: GraphOptimizeRequest, user):
             changed=result.get("changed", 0),
             edges_before=result.get("edges_before", 0), edges_after=result.get("edges_after", 0),
         )
-        return {**result, "enabled": True, "doc_id": doc_id, "kb_name": req.kb_name}
+        return {**result, **shown, "enabled": True, "doc_id": doc_id, "kb_name": req.kb_name}
     except GraphError as e:
         logger.warning("Graph optimise failed: %s", e)
         return {"selections": {}, "enabled": True,
@@ -2078,8 +2150,9 @@ def _graph_optimize_all(name: str, skip_annotated: bool, user):
             changed=res.get("changed", 0),
             edges_before=res.get("edges_before", 0), edges_after=res.get("edges_after", 0),
         )
+        shown = dict(mention_candidates)
         for sidx, cui in res["selections"].items():
-            updates.append({"idx": int(sidx), "cui": cui})
+            updates.append({"idx": int(sidx), "cui": cui, "candidates": shown[int(sidx)]})
         edges_before_total += res["edges_before"]
         edges_after_total += res["edges_after"]
         docs_done += 1
@@ -2087,7 +2160,7 @@ def _graph_optimize_all(name: str, skip_annotated: bool, user):
     # single atomic write of everything
     with _WRITE_LOCK, _decision_log(user) as tx:
         _require_unchanged(name, cfg)
-        out_df = init_output(out_path, df, kb_names, who)
+        out_df = _init_layer(cfg, out_path, df, who)
         # a row someone saved while this ran is theirs: leave it alone
         updates = [u for u in updates
                    if str(out_df.at[u["idx"], kb] or "") == str(snapshot.at[u["idx"], kb] or "")]
@@ -2098,6 +2171,7 @@ def _graph_optimize_all(name: str, skip_annotated: bool, user):
             out_df.at[u["idx"], ANNOTATOR_COL] = who
             out_df.at[u["idx"], LLM_COL] = ""        # graph-driven, not LLM
             out_df.at[u["idx"], kb] = u["cui"]
+            _stamp_script(cfg, out_df, u["idx"], "auto_match", u["candidates"])
         save_output(out_path, out_df)
 
     return {

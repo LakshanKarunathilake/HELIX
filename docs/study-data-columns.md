@@ -1,0 +1,40 @@
+# What a study session stores for each mention
+
+A session with a `study_condition` (and without `review_mode`) writes these columns beside the annotation, in
+`annotated.csv` or, on a server with accounts, `annotations/<user id>.csv`. The server's
+decision log also keeps every save with its time, its author (a person or Auto-match) and the
+old and new value. `eval/analyze_study.py` reads both kinds of file.
+
+**The first human decision.** Written once, at the first save a person makes; later saves do not
+change it.
+
+| Column | Meaning |
+|---|---|
+| `_method` | How it was decided, see below |
+| `_first_id`, `_first_saved_at` | The concept chosen, and when (UTC) |
+| `_trigger` | What saved it: `next`, `prev`, `countdown`, `document_view` |
+| `_top1_id`, `_selected_rank` | The search's first candidate, and the rank of the chosen one |
+| `_candidates` | The list on screen, in order: `[[id, score], ...]`; `[]` when the search found nothing, empty when not known; cut from the end at 4,096 characters |
+| `_elapsed_ms` | Time on the mention, including the next three |
+| `_search_ms`, `_search_failed` | Wait for the list; 1 if the search gave an error |
+| `_docview_ms` | Document view open |
+| `_away_ms` | Page hidden or not in focus (an outside look-up counts here) |
+| `_condition`, `_debug_gold_shown` | Condition; 1 if the gold answer was visible |
+| `_llm_id`, `_llm_confidence` | What the LLM suggested (condition C4 only) |
+| `_panels`, `_hint`, `_confidence` | Panels opened, main reason, confidence (`collect_feedback`) |
+
+**What happened around it.**
+
+| Column | Meaning |
+|---|---|
+| `_auto_match_id` | The concept Auto-match had stored before any human decision |
+| `_last_method` | Label of the latest change |
+| `_revisions` | Number of later saves by the annotator |
+
+**Labels in `_method`.** `auto_accept`: the countdown ran out. `user_accept`: Next was pressed on the
+suggestion (the search's, the LLM's or a script's), nothing changed. `graph_accept`: kept the concept that Auto-match had put in place of
+the search's first. `user_confirm`: chose the search's first candidate themselves.
+`user_override`: chose another concept. `manual_entry`: typed an ID. `nil`: no concept fits.
+`auto_match` and `auto_annotate`: only a program has set this mention; no person has decided it.
+
+Not recorded by the tool: the annotator's background, training, consent and workload.

@@ -61,3 +61,13 @@ def test_a_graph_address_needs_its_password_from_the_environment(sessions, monke
 def test_headers_must_be_a_json_object(sessions):
     with pytest.raises(SystemExit):
         main(["--sessions-dir", str(sessions), "--prefix", "s3", "--kb-headers", "[1]"])
+
+
+def test_the_questions_after_each_decision_can_be_switched_on(sessions):
+    assert apply(sessions, "s3", collect_feedback=True) == ["s3-1-c1", "s3-1-c3"]
+    assert _cfg(sessions, "s3-1-c1")["collect_feedback"] is True
+    assert "collect_feedback" not in _cfg(sessions, "other-1-c3")
+    main(["--sessions-dir", str(sessions), "--prefix", "other", "--collect-feedback"])
+    assert _cfg(sessions, "other-1-c3")["collect_feedback"] is True
+    main(["--sessions-dir", str(sessions), "--prefix", "other", "--kb-url", "http://new"])
+    assert _cfg(sessions, "other-1-c3")["collect_feedback"] is True      # left alone

@@ -158,3 +158,11 @@ def test_excluding_an_unknown_session_is_refused(tmp_path):
     with pytest.raises(SystemExit):
         main(["--rotate", "--root", str(root), "--out-dir", str(tmp_path / "o"),
               "--exclude-session", "nope"])
+
+
+@pytest.mark.parametrize("flags,asks", [([], True), (["--no-feedback"], False)])
+def test_study_sessions_ask_for_reason_and_confidence_unless_told_not_to(tmp_path, flags, asks):
+    root = _corpus(tmp_path)
+    out = tmp_path / "out"
+    main(["--rotate", "--size", "10", "--prefix", "t", "--root", str(root), "--out-dir", str(out), *flags])
+    assert {json.loads(p.read_text())["collect_feedback"] for p in out.glob("*/session.json")} == {asks}

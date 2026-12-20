@@ -142,6 +142,7 @@ function svgToPng(svg: string, w: number, h: number, scale: number): Promise<Blo
  */
 export function GraphPanel({ data, selectedId, onSelect, title = 'Graph neighborhood', width = 356, height = 300, onCollapse, suggestionIds, isolatedIds, downloadable, onExpandCandidates }: Props) {
   const [hover, setHover] = useState<string | null>(null)
+  const svgRef = useRef<SVGSVGElement>(null)   // before the early returns: an empty graph can fill up later
 
   const W = width
   const H = height
@@ -226,7 +227,6 @@ export function GraphPanel({ data, selectedId, onSelect, title = 'Graph neighbor
   }
 
   // ── exact-preview export: serialise the LIVE svg node, exactly as shown ──────
-  const svgRef = useRef<SVGSVGElement>(null)
   const exportExact = async (fmt: 'svg' | 'png') => {
     const src = svgRef.current
     if (!src) return

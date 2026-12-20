@@ -154,7 +154,7 @@ export function AutoAnnotateModal({ sessionName, cfg, onClose, onComplete }: Pro
         if (r.error) { addLog(`Doc ${docs[d].doc_id}: ✗ ${r.error}`); continue }
         const changes = Object.entries(r.selections)
         if (changes.length) {
-          await api.saveRowsBatch(sessionName, changes.map(([i, cui]) => ({ idx: +i, annotations: { [kb.name]: cui }, llm_used: '' })))
+          await api.saveRowsBatch(sessionName, changes.map(([i, cui]) => ({ idx: +i, annotations: { [kb.name]: cui }, llm_used: '', candidates: r.retrieved?.[i] })))
         }
         eb += r.edges_before; ea += r.edges_after; ref += r.changed
         setS2(s => ({ ...s, before: eb, after: ea, refined: ref }))

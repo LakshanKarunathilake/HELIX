@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Point study sessions at their search server and graph, in place.
+"""Point study sessions at their search server and graph, in place, and switch on the
+questions after each decision.
 
 The study sessions are built before the search server and the graph exist. This sets
 them afterwards without rebuilding (a rebuild would lose the annotations): the search
 server's address and headers on every session of a prefix, and the Neo4j connection
-on the sessions that have the graph on (condition C3). Nothing else in a session.json
-changes. It needs nothing from HELIX, so it can run in the api container:
+on the sessions that have the graph on (condition C3). ``--collect-feedback`` makes every
+session of the prefix ask for the main reason and the confidence after each decision, and
+record which panels were opened. Nothing else in a session.json changes. It needs nothing from HELIX, so it can run in the api container:
 
     ./hc exec -T api python - --prefix study3 --kb-url http://kb-study:8765/query \
         --kb-headers '{"Authorization": "Bearer ..."}' \
@@ -23,7 +25,8 @@ from pathlib import Path
 
 
 def apply(sessions_dir: Path, prefix: str, *, kb_url: str | None = None,
-          kb_headers: str | None = None, graph: dict | None = None) -> list[str]:
+          kb_headers: str | None = None, graph: dict | None = None,
+          collect_feedback: bool = False) -> list[str]:
     """Update every ``<prefix>-*`` session; returns the names changed."""
     changed = []
     for path in sorted(Path(sessions_dir).glob(f"{prefix}-*/session.json")):
@@ -36,6 +39,8 @@ def apply(sessions_dir: Path, prefix: str, *, kb_url: str | None = None,
                 kb["headers"] = kb_headers
         if graph is not None and cfg.get("enable_graph"):
             cfg["graph"] = graph
+        if collect_feedback:
+            cfg["collect_feedback"] = True
         if json.dumps(cfg, sort_keys=True) != before:
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(cfg, indent=2))
@@ -53,6 +58,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--graph-uri")
     ap.add_argument("--graph-user", default="neo4j")
     ap.add_argument("--graph-database")
+    ap.add_argument("--collect-feedback", action="store_true",
+                    help="ask for reason and confidence after each decision")
     args = ap.parse_args(argv)
     if args.kb_headers is not None:
         try:
@@ -69,7 +76,7 @@ def main(argv: list[str] | None = None) -> None:
                  "database": args.graph_database, "node_label": "Concept", "id_prop": "cui",
                  "rel_type": "RELATES_TO", "rel_prop": "rel", "name_prop": "name"}
     names = apply(Path(args.sessions_dir), args.prefix, kb_url=args.kb_url,
-                  kb_headers=args.kb_headers, graph=graph)
+                  kb_headers=args.kb_headers, graph=graph, collect_feedback=args.collect_feedback)
     print(f"updated {len(names)} session(s)" + (": " + ", ".join(names) if names else ""))
 
 
