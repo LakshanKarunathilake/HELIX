@@ -5,6 +5,7 @@ import { AlertCircle, Ban, CheckCircle2, ChevronRight, ClipboardCheck, Loader2, 
 import * as api from '@/api/client'
 import { GraphPanel } from '@/components/GraphPanel'
 import { flaggedRows, groupMentions } from '@/lib/checkFlags'
+import { nextToVisit } from '@/lib/nextMention'
 import { buildProvenance, parseIds } from '@/lib/provenance'
 import type {
   AiInfo, CheckMention, DocumentCheck as CheckData, GraphData, PanelName, SessionConfig,
@@ -19,6 +20,9 @@ const POLL_MS = 3000   // as on the mention screen: ask again while the AI answe
 const EMPTY_GRAPH: GraphData = { nodes: [], edges: [], enabled: true }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+/** Every mention is saved or filled: this is the document check, not a view of the picks so far. */
+const documentDone = (d: CheckData) => nextToVisit(d.mentions, -1) === 'check'
 
 /** Distinct saved ids of the mentions, in document order (NIL and empty left out). */
 function distinctPicks(mentions: CheckMention[], kb: string): string[] {
@@ -37,10 +41,14 @@ interface Opened {
   /** "Different meaning here": the next save is sent with `split`, even with the same concept. */
   split: boolean
   openedAt: number
+  /** Date.now() at opening: a row fetched before this is not what the panel shows now. */
+  openedAtMs: number
   /** The saved pick shown at opening (preselected_id). */
   shownPick: string
-  /** The AI note's state at opening (ai_status_shown); undefined when no note is shown. */
+  /** The AI note's state shown (ai_status_shown): the document's value until the first fresh
+   *  fetch of the row, then that row's value; undefined when no note is shown. */
   aiStatus?: AiInfo['status']
+  aiFromRow: boolean
 }
 
 /**
@@ -49,13 +57,19 @@ interface Opened {
  * C1 and C2: a plain list. In both, a mention can be opened in its document and
  * its pick changed (a person's save; its repeats follow), and a repeat can be
  * split off with "Different meaning here".
+ *
+ * Opened from the mention header while the document still has mentions to visit,
+ * it is only a view of the picks so far: it records no check event, has no
+ * "Looks right", and offers "Back to the mentions". It becomes the check (and
+ * posts `open`) once a save here leaves nothing to visit.
  */
 export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
   sessionName: string
   cfg: SessionConfig
   /** Any row of the document. */
   idx: number
-  /** After the check is recorded as finished: the next document or the end. */
+  /** After the check is recorded as finished (or, before the document is done,
+   *  "Back to the mentions"): the page goes to the open mentions, the next document or the end. */
   onFinish: () => void | Promise<void>
 }) {
   const qc = useQueryClient()
@@ -69,6 +83,8 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
   const [checked, setChecked] = useState<Set<number>>(new Set())
   const [loadError, setLoadError] = useState('')
   const started = useRef(false)
+  // Set once `open` is sent; every other check event is sent only after it.
+  const openSent = useRef(false)
   const openPosted = useRef<Promise<unknown>>(Promise.resolve())
 
   const load = async () => {
@@ -88,18 +104,23 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
     return { d, g }
   }
 
-  // On open: the document, then (C3) its graph, then one `open` event with the rows flagged.
+  // One `open` event with the rows flagged, the first time the document is seen done.
+  const openIfDone = (d: CheckData, g: GraphData | null) => {
+    if (openSent.current || !documentDone(d)) return
+    openSent.current = true
+    const flagged = graphOn ? [...flaggedRows(d.mentions, isolatedIn(g), kb.name)].sort((a, b) => a - b) : []
+    openPosted.current = api.postCheckEvent(sessionName, { idx, event: 'open', flagged }).catch(() => {})
+  }
+
+  // On open: the document, then (C3) its graph, then `open` if the document is done.
   const start = async () => {
     setLoadError('')
-    let flagged: number[]
     try {
       const { d, g } = await load()
-      flagged = graphOn ? [...flaggedRows(d.mentions, isolatedIn(g), kb.name)].sort((a, b) => a - b) : []
+      openIfDone(d, g)
     } catch (e) {
       setLoadError(message(e))
-      return
     }
-    openPosted.current = api.postCheckEvent(sessionName, { idx, event: 'open', flagged }).catch(() => {})
   }
   useEffect(() => {
     if (started.current) return
@@ -108,6 +129,7 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
   }, [])
 
   const mentions = dc?.mentions ?? []
+  const isCheck = !!dc && documentDone(dc)
   const isolated = useMemo(() => isolatedIn(pickGraph), [pickGraph])
   // Flags follow the picks: a change here can isolate another pick.
   const flagged = useMemo(
@@ -125,7 +147,9 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
   // ── the opened mention ──────────────────────────────────────────────────
   const [opened, setOpened] = useState<Opened | null>(null)
   const [selection, setSelection] = useState('')
-  const [busy, setBusy] = useState<'' | 'save' | 'looks' | 'finish'>('')
+  const [busy, setBusy] = useState<'' | 'save' | 'refresh' | 'looks' | 'finish'>('')
+  // Saved, but the reload after it failed: no save until "Try again" reloads.
+  const [refreshFailed, setRefreshFailed] = useState(false)
   const [note, setNote] = useState('')
   const [finishError, setFinishError] = useState('')
   const manualEntryRef = useRef(false)
@@ -141,14 +165,14 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
     }
     const saved = m.selected?.[kb.name] ?? ''
     setOpened({
-      idx: m.idx, split, openedAt: performance.now(), shownPick: saved,
-      aiStatus: showAi ? m.ai?.status : undefined,
+      idx: m.idx, split, openedAt: performance.now(), openedAtMs: Date.now(), shownPick: saved,
+      aiStatus: showAi ? m.ai?.status : undefined, aiFromRow: false,
     })
     setSelection(saved)
     setNote('')
     manualEntryRef.current = false
     panelsRef.current = new Set()
-    if (!openedSent.current.has(m.idx)) {
+    if (openSent.current && !openedSent.current.has(m.idx)) {
       openedSent.current.add(m.idx)
       api.postCheckEvent(sessionName, { idx, event: 'opened', row: m.idx }).catch(() => {})
     }
@@ -162,9 +186,16 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
     queryKey: ['v2-check-row', sessionName, opened?.idx],
     queryFn: () => api.getRow(sessionName, opened!.idx),
     enabled: !!opened,
+    staleTime: 0,   // fetched again on every opening: the AI status shown must be current
     refetchInterval: q => (showAi && q.state.data?.suggestion?.ai?.status === 'pending' ? POLL_MS : false),
   })
   const row = opened && rowQ.data?.idx === opened.idx ? rowQ.data : undefined
+  // The AI status the panel shows: taken from the first fetch of the row after opening.
+  useEffect(() => {
+    if (!opened || opened.aiFromRow || !row || rowQ.dataUpdatedAt < opened.openedAtMs) return
+    const status = showAi ? row.suggestion?.ai?.status : undefined
+    setOpened(o => (o && o.idx === row.idx ? { ...o, aiStatus: status, aiFromRow: true } : o))
+  }, [opened, row, rowQ.dataUpdatedAt])
   // The same query as the mention screen's, so the list is the one the person saw there.
   const candQ = useQuery({
     queryKey: ['v2-candidates', sessionName, opened?.idx],
@@ -200,10 +231,11 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
   const openGraph = graphOn && opened && cands ? openGraphQ.data ?? null : null
   const overlaySet = useMemo(() => new Set(openGraph ? overlay : []), [openGraph, overlay])
 
-  // Each candidate's links to the other mentions' picks (the "links to" lines).
+  // Each candidate's links to the picks of the other words (not this mention's own
+  // repeats, which carry this mention's pick) — the "links to" lines.
   const otherPicks = useMemo(
-    () => (opened ? distinctPicks(mentions.filter(m => m.idx !== opened.idx), kb.name) : []),
-    [mentions, opened?.idx, kb.name],
+    () => (active ? distinctPicks(mentions.filter(m => m.head !== active.head), kb.name) : []),
+    [mentions, active?.head, kb.name],
   )
   const links = useMemo<((id: string) => string[]) | null>(() => {
     if (!graphOn || !opened || !cands) return null
@@ -282,9 +314,24 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
   const dirty = !!opened && (opened.split || selection !== savedPick)
 
   // A person's save of the row (its repeats follow), then the `changed` event and a refresh.
+  // Reload the document after a save; until it succeeds no other save is allowed.
+  const refresh = async () => {
+    setBusy('refresh')
+    try {
+      const { d, g } = await load()
+      setRefreshFailed(false)
+      openIfDone(d, g)
+    } catch {
+      setRefreshFailed(true)
+    }
+    setBusy('')
+  }
+
   const save = async () => {
-    if (!opened || !active || busy) return
+    if (!opened || !active || busy || refreshFailed) return
     const o = opened
+    // A first decision saved here is not a change of a pick.
+    const hadPick = (active.selected?.[kb.name] ?? '').trim() !== ''
     const sel = selection
     if (!sel) { setNote(`Select an option for: ${kb.name}`); return }
     setBusy('save')
@@ -305,23 +352,20 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
       setBusy('')
       return
     }
-    setChecked(prev => new Set(prev).add(o.idx))
     setOpened(cur => (cur && cur.idx === o.idx ? { ...cur, split: false } : cur))
-    await api.postCheckEvent(sessionName, { idx, event: 'changed', row: o.idx }).catch(() => {})
+    if (openSent.current && hadPick) {
+      setChecked(prev => new Set(prev).add(o.idx))
+      await api.postCheckEvent(sessionName, { idx, event: 'changed', row: o.idx }).catch(() => {})
+    }
     for (const key of [['row', sessionName], ['document-check', sessionName], ['progress', sessionName],
       ['v2-check-row', sessionName, o.idx]]) {
       void qc.invalidateQueries({ queryKey: key })
     }
-    try {
-      await load()
-    } catch (e) {
-      setNote(`Saved. Could not refresh the check: ${message(e)}`)
-    }
-    setBusy('')
+    await refresh()
   }
 
   const looksRight = async () => {
-    if (!opened || busy) return
+    if (!opened || busy || !openSent.current) return
     const r = opened.idx
     setBusy('looks')
     setNote('')
@@ -334,8 +378,19 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
     setBusy('')
   }
 
+  // Before the document is done: back to its mentions, recording nothing.
+  const back = async () => {
+    if (busy || refreshFailed) return
+    setBusy('finish')
+    try {
+      await onFinish()
+    } finally {
+      setBusy('')
+    }
+  }
+
   const finish = async () => {
-    if (busy) return
+    if (busy || refreshFailed || !openSent.current) return
     setBusy('finish')
     setFinishError('')
     try {
@@ -421,7 +476,7 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
     [...(cands?.dense ?? []), ...(cands?.lexical ?? [])].find(c => c.id === id)?.label
     ?? (sug?.id === id ? sug.name : null)
   const candError = candQ.error?.message ?? cands?.error ?? ''
-  const canLooksRight = !!active && graphOn && flagged.has(active.idx) && !checked.has(active.idx)
+  const canLooksRight = isCheck && !!active && graphOn && flagged.has(active.idx) && !checked.has(active.idx)
   const repeats = active
     ? mentions.filter(m => m.idx !== active.idx && m.head === active.head).map(m => m.span).filter(Boolean)
     : []
@@ -443,6 +498,11 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
       <div className="flex-1 overflow-hidden flex max-md:flex-col max-md:overflow-y-auto">
         <div className="w-[38%] min-w-0 border-r border-gray-200 overflow-y-auto max-md:w-full max-md:border-r-0 max-md:overflow-visible">
           <div className="px-4 py-4 space-y-4 max-md:px-3 max-md:py-3">
+            {!isCheck && (
+              <p className="text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 break-words">
+                This document still has mentions to do. The document check comes after the last one.
+              </p>
+            )}
             {graphOn ? (
               <>
                 <Group title="To check" tone="amber" empty="Nothing left to check.">{groups.toCheck.map(mentionRow)}</Group>
@@ -528,7 +588,7 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
                     </button>
                   )}
                   <button className="btn-primary text-sm ml-auto max-sm:ml-0 max-sm:flex-1 max-sm:justify-center"
-                          onClick={() => void save()} disabled={!!busy || !dirty}>
+                          onClick={() => void save()} disabled={!!busy || refreshFailed || !dirty}>
                     {busy === 'save' && <Loader2 className="w-4 h-4 animate-spin" />}
                     Save
                   </button>
@@ -600,18 +660,34 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
 
       <div className="bg-white border-t border-gray-200 px-6 py-3 max-md:px-3 max-md:pt-2 max-md:pb-[max(0.5rem,env(safe-area-inset-bottom))] flex-shrink-0">
         <div className="flex items-center gap-3 max-md:flex-col max-md:items-stretch max-md:gap-2">
-          {finishError ? (
+          {refreshFailed ? (
+            <div className="flex items-center gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-1.5 flex-1 min-w-0 max-sm:flex-wrap">
+              <AlertCircle className="w-4 h-4 flex-shrink-0" />
+              <span className="min-w-0 break-words">Saved. Could not refresh the check.</span>
+              <button className="btn-secondary text-xs py-1 ml-auto" onClick={() => void refresh()} disabled={!!busy}>
+                Try again
+              </button>
+            </div>
+          ) : finishError ? (
             <div className="flex items-center gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-1.5 flex-1 min-w-0 break-words">
               <AlertCircle className="w-4 h-4 flex-shrink-0" /> <span className="min-w-0">{finishError}</span>
             </div>
           ) : (
             <div className="flex-1 text-xs text-gray-400 max-md:hidden">
-              {graphOn && groups.toCheck.length > 0 ? `${groups.toCheck.length} to check` : ''}
+              {isCheck && graphOn && groups.toCheck.length > 0 ? `${groups.toCheck.length} to check` : ''}
             </div>
           )}
-          <button className="btn-primary max-md:justify-center" onClick={() => void finish()} disabled={!!busy}>
-            {busy === 'finish' && <Loader2 className="w-4 h-4 animate-spin" />} Finish document <ChevronRight className="w-4 h-4" />
-          </button>
+          {isCheck ? (
+            <button className="btn-primary max-md:justify-center" onClick={() => void finish()}
+                    disabled={!!busy || refreshFailed}>
+              {busy === 'finish' && <Loader2 className="w-4 h-4 animate-spin" />} Finish document <ChevronRight className="w-4 h-4" />
+            </button>
+          ) : (
+            <button className="btn-primary max-md:justify-center" onClick={() => void back()}
+                    disabled={!!busy || refreshFailed}>
+              {busy === 'finish' && <Loader2 className="w-4 h-4 animate-spin" />} Back to the mentions <ChevronRight className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </div>
     </div>

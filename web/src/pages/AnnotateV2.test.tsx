@@ -405,7 +405,7 @@ describe('AnnotateV2', () => {
     await waitFor(() => expect(screen.getByTestId('mention-label')).toHaveTextContent('glucose'))
   })
 
-  it('the header opens the check of the current document', async () => {
+  it('the header shows the picks so far before the document is done, recording nothing', async () => {
     fx.suggestion[0] = sug('C1')
     setup()
     renderPage()
@@ -414,11 +414,34 @@ describe('AnnotateV2', () => {
     expect(await screen.findByTestId('document-check')).toBeInTheDocument()
     expect(screen.queryByTestId('mention-label')).toBeNull()
     expect(api.getDocumentCheck).toHaveBeenLastCalledWith('s', 0)
-    await waitFor(() => expect(api.postCheckEvent).toHaveBeenCalledWith('s', { idx: 0, event: 'open', flagged: [] }))
+    expect(await screen.findByRole('button', { name: 'Back to the mentions' })).toBeInTheDocument()
+    expect(screen.getByText('This document still has mentions to do. The document check comes after the last one.'))
+      .toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Finish document' })).toBeNull()
+    expect(api.postCheckEvent).not.toHaveBeenCalled()
     expect(api.saveRow).not.toHaveBeenCalled()
   })
 
-  it('Finish document in a check opened from the header goes back to the open mention', async () => {
+  it('after a header visit, the check at the end of the document posts open once and Finish posts finish', async () => {
+    fx.suggestion[0] = sug('C1')
+    setup()
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'Document check' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Back to the mentions' }))
+    await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+    fireEvent.click(saveButton())
+    await waitFor(() => expect(screen.getByTestId('mention-label')).toHaveTextContent('glucose'))
+    await waitFor(() => expect(card('C2')).toHaveAttribute('data-selected', 'true'))
+    fireEvent.click(saveButton())
+    fireEvent.click(await screen.findByRole('button', { name: 'Finish document' }))
+    expect(await screen.findByTestId('finished')).toBeInTheDocument()
+    expect(vi.mocked(api.postCheckEvent).mock.calls.map(c => c[1])).toEqual([
+      { idx: 1, event: 'open', flagged: [] },
+      { idx: 1, event: 'finish' },
+    ])
+  })
+
+  it('Back to the mentions in a check opened from the header returns to the open mention', async () => {
     fx.mentions = [
       { idx: 0, label: 'metformin', span: at('metformin'), head: 0 },
       { idx: 1, label: 'Metformin', span: at('Metformin'), head: 0 },
@@ -428,10 +451,11 @@ describe('AnnotateV2', () => {
     setup()
     renderPage()
     fireEvent.click(await screen.findByRole('button', { name: 'Document check' }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Finish document' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Back to the mentions' }))
     await waitFor(() => expect(screen.getByTestId('mention-label')).toHaveTextContent('metformin'))
     expect(screen.queryByTestId('document-check')).toBeNull()
     expect(screen.getByText('Document')).toHaveTextContent('Document D1')
+    expect(api.postCheckEvent).not.toHaveBeenCalled()
     expect(api.saveRow).not.toHaveBeenCalled()
   })
 

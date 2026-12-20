@@ -32,6 +32,8 @@ const NAMES: Record<string, string> = {
 interface Mention {
   idx: number; label: string; span: string; head: number
   unsure?: boolean; near_tie?: boolean; ai?: AiInfo | null
+  /** The AI answer the row fetch returns, when newer than the document fetch's. */
+  rowAi?: AiInfo
 }
 
 /** The server as the tests see it. */
@@ -94,7 +96,7 @@ function setup() {
       idx, total: fx.mentions.length, label: m.label, label_column: 'mention', info: {},
       annotations: { [KB]: fx.saved[idx] ?? '' }, context_text: TEXT, entity_span: m.span,
       doc_progress: null, feedback: null,
-      suggestion: sug(fx.saved[idx] || 'C1', { near_tie: !!m.near_tie, ai: m.ai ?? null }),
+      suggestion: sug(fx.saved[idx] || 'C1', { near_tie: !!m.near_tie, ai: m.rowAi ?? m.ai ?? null }),
     }
   })
   vi.mocked(api.getCandidates).mockResolvedValue({ dense: CANDS, lexical: [], llm: null, error: null })
@@ -148,6 +150,8 @@ const clickCard = (id: string) => fireEvent.click(within(card(id)!).getByText(id
 const lastGraph = () => vi.mocked(GraphPanel).mock.lastCall![0]
 const events = (event: string) =>
   vi.mocked(api.postCheckEvent).mock.calls.filter(c => c[1].event === event)
+const EARLY = 'This document still has mentions to do. The document check comes after the last one.'
+const REFRESH_FAILED = 'Saved. Could not refresh the check.'
 
 beforeEach(() => {
   vi.resetAllMocks()
@@ -317,6 +321,90 @@ describe('DocumentCheck', () => {
     expect(vi.mocked(api.saveRow).mock.calls[0][4]).toEqual(expect.objectContaining({
       ai_status_shown: 'ready', preselected_id: 'C3', user_interacted: true,
     }))
+  })
+
+  it('opened while mentions remain, it records nothing and offers Back to the mentions', async () => {
+    fx.saved = { 0: 'C1', 2: 'C1' }   // row 1 not done yet
+    const onFinish = renderCheck()
+    expect(await screen.findByText(EARLY)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Finish document' })).toBeNull()
+    await waitFor(() => expect(rows('To check')).toEqual([0]))
+    openRow(0)
+    await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+    expect(screen.queryByRole('button', { name: 'Looks right' })).toBeNull()
+    clickCard('C1')
+    clickCard('C2')
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(api.getDocumentCheck).toHaveBeenCalledTimes(2))
+    expect(api.saveRow).toHaveBeenCalledTimes(1)   // saves still go through
+    fireEvent.click(screen.getByRole('button', { name: 'Back to the mentions' }))
+    await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1))
+    expect(api.postCheckEvent).not.toHaveBeenCalled()
+  })
+
+  it('saving the last open mention turns the view into the check: open once, no changed for a first decision', async () => {
+    fx.saved = { 0: 'C1', 2: 'C1' }
+    const onFinish = renderCheck()
+    await screen.findByText(EARLY)
+    openRow(1)
+    await waitFor(() => expect(card('C3')).not.toBeNull())
+    clickCard('C3')
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(events('open')).toHaveLength(1))
+    expect(events('open')[0][1]).toEqual({ idx: 0, event: 'open', flagged: [0] })
+    expect(vi.mocked(api.saveRow).mock.calls[0].slice(1, 3)).toEqual([1, { [KB]: 'C3' }])
+    expect(screen.queryByText(EARLY)).toBeNull()
+    fireEvent.click(await screen.findByRole('button', { name: 'Finish document' }))
+    await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(api.postCheckEvent).mock.calls.map(c => c[1].event)).toEqual(['open', 'finish'])
+  })
+
+  it('a failed refresh after a save allows no second save; Try again only refreshes', async () => {
+    renderCheck()
+    await waitFor(() => expect(rows('Connected or checked')).toEqual([1]))
+    openRow(1)
+    await waitFor(() => expect(card('C3')).toHaveAttribute('data-selected', 'true'))
+    clickCard('C3')
+    clickCard('C2')
+    vi.mocked(api.getDocumentCheck).mockRejectedValueOnce(new Error('network down'))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByText(REFRESH_FAILED)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(api.saveRow).toHaveBeenCalledTimes(1)
+    expect(events('changed')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(screen.queryByText(REFRESH_FAILED)).toBeNull())
+    expect(api.getDocumentCheck).toHaveBeenCalledTimes(3)
+    expect(api.saveRow).toHaveBeenCalledTimes(1)
+    expect(events('changed')).toHaveLength(1)
+    expect(document.querySelector('[data-row="1"] [data-pick]')).toHaveTextContent('Metformin hydrochloride')
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()   // nothing changed since
+  })
+
+  it('records the AI status of the fresh row fetch, not the older document fetch', async () => {
+    fx.mentions[1] = {
+      ...fx.mentions[1], near_tie: true,
+      ai: { status: 'pending', pick: '', final_pick: '', rationale: '' }, rowAi: aiReady('C2'),
+    }
+    renderCheck(C2)
+    await waitFor(() => expect(rows('All picks')).toEqual([0, 1]))
+    openRow(1)
+    await waitFor(() => expect(card('C3')).toHaveAttribute('data-selected', 'true'))
+    fireEvent.click(screen.getByRole('button', { name: 'Use this' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(api.saveRow).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(api.saveRow).mock.calls[0][4]).toEqual(expect.objectContaining({ ai_status_shown: 'ready' }))
+  })
+
+  it("links-to lines leave out the opened mention's own repeats", async () => {
+    fx.edges = [{ source: 'C1', target: 'C2', rel: 'RO' }, { source: 'C2', target: 'C3', rel: 'RO' }]
+    renderCheck()
+    await waitFor(() => expect(rows('To check')).toEqual([0]))
+    openRow(0)   // its repeat, row 2, also has C1
+    expect(await screen.findByText('links to Glucose')).toBeInTheDocument()
+    expect(screen.queryByText(/^links to .*Metformin/)).toBeNull()
+    expect(screen.getAllByText('links to nothing picked so far')).toHaveLength(2)
   })
 
   it('C1 shows no AI note', async () => {
