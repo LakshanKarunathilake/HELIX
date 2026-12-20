@@ -85,7 +85,7 @@ _WRITE_LOCK = threading.Lock()
 # A hosted server publishes no API documentation.
 _NO_DOCS = ({"docs_url": None, "redoc_url": None, "openapi_url": None}
             if hosted_mode() else {})
-app = FastAPI(title="ELTool API", version="2.0.0", **_NO_DOCS)
+app = FastAPI(title="ELTool API", version="2.1.0", **_NO_DOCS)
 # Registered before CORS so CORS is the outer layer: a 401 or 403 from a gate still
 # carries CORS headers, and preflight requests never reach the gates. The last one
 # registered runs first, so a caller without a login gets 401 before the origin check.
