@@ -65,3 +65,9 @@ def test_no_candidates_retrieved_is_auto_accept_of_nothing():
         classify_method(selected="", top1_id="", user_interacted=False)
         == "auto_accept"
     )
+
+
+def test_reference_id_replaces_top1_for_confirm():
+    assert classify_method("C1", "C5", True, reference_id="C1") == "user_confirm"
+    assert classify_method("C5", "C5", True, reference_id="C1") == "user_override"
+    assert classify_method("C5", "C5", True, reference_id=None) == "user_confirm"

@@ -14,6 +14,8 @@ interface Props {
   onCollapse?: () => void      // when set, header shows a minimize button
   suggestionIds?: Set<string>  // nodes to draw as candidate "suggestions" (distinct color)
   isolatedIds?: Set<string>    // override which nodes count as isolated (else uses node.isolated)
+  aiIds?: Set<string>          // nodes ringed violet (the document check: picks with an AI note)
+  checkedIds?: Set<string>     // nodes ringed green (the document check: picks marked checked)
   downloadable?: boolean       // show a "download image" control (PNG / SVG) for papers
   // for the "expand candidates" export option: fetch a fuller graph (all candidates + edges)
   onExpandCandidates?: () => Promise<{ data: GraphData; suggestionIds?: Set<string> }>
@@ -143,7 +145,7 @@ function svgToPng(svg: string, w: number, h: number, scale: number): Promise<Blo
  * only for the hovered / selected node — so a 40-node document graph reads as a
  * clean ring instead of overlapping text. Pure SVG, no external libs.
  */
-export function GraphPanel({ data, selectedId, onSelect, title = 'Graph neighborhood', width = 356, height = 300, onCollapse, suggestionIds, isolatedIds, downloadable, onExpandCandidates }: Props) {
+export function GraphPanel({ data, selectedId, onSelect, title = 'Graph neighborhood', width = 356, height = 300, onCollapse, suggestionIds, isolatedIds, aiIds, checkedIds, downloadable, onExpandCandidates }: Props) {
   const [hover, setHover] = useState<string | null>(null)
   const svgRef = useRef<SVGSVGElement>(null)
 
@@ -339,15 +341,26 @@ export function GraphPanel({ data, selectedId, onSelect, title = 'Graph neighbor
         {/* nodes */}
         {Object.values(placed).map(p => {
           const isFocus = p.id === focus
+          const r = isFocus ? p.r + 2 * scale : p.r
+          const ai = !!aiIds?.has(p.id)
           return (
             <g key={p.id}
                onMouseEnter={() => setHover(p.id)}
                onClick={() => { if (!touch.current && p.cand) onSelect?.(p.id) }}
                style={{ cursor: p.cand && onSelect ? 'pointer' : 'default' }}>
-              <circle cx={p.x} cy={p.y} r={isFocus ? p.r + 2 * scale : p.r}
+              <circle cx={p.x} cy={p.y} r={r}
                       fill={fillFor(p)}
                       stroke={p.id === selectedId ? '#065f46' : 'white'}
                       strokeWidth={(p.id === selectedId ? 2 : 1) * scale} />
+              {/* optional rings (only when the props are given): AI note inside, checked outside */}
+              {ai && (
+                <circle data-ring="ai" cx={p.x} cy={p.y} r={r + 2.5 * scale} fill="none"
+                        stroke="#7c3aed" strokeWidth={1.4 * scale} pointerEvents="none" />
+              )}
+              {checkedIds?.has(p.id) && (
+                <circle data-ring="checked" cx={p.x} cy={p.y} r={r + (ai ? 5 : 2.5) * scale} fill="none"
+                        stroke="#10b981" strokeWidth={1.4 * scale} pointerEvents="none" />
+              )}
             </g>
           )
         })}
@@ -392,6 +405,12 @@ export function GraphPanel({ data, selectedId, onSelect, title = 'Graph neighbor
           <span className="flex items-center gap-1"><Dot c="#3b82f6" /> candidate</span>
         )}
         <span className="flex items-center gap-1"><Dot c="#9ca3af" /> neighbor</span>
+        {aiIds && aiIds.size > 0 && (
+          <span className="flex items-center gap-1"><Ring c="#7c3aed" /> AI note</span>
+        )}
+        {checkedIds && checkedIds.size > 0 && (
+          <span className="flex items-center gap-1"><Ring c="#10b981" /> checked</span>
+        )}
       </div>
     </div>
   )
@@ -504,4 +523,8 @@ function GraphExportMenu({ onExport, onExportExact, canExpand }: {
 
 function Dot({ c }: { c: string }) {
   return <span className="inline-block w-2 h-2 rounded-full" style={{ background: c }} />
+}
+
+function Ring({ c }: { c: string }) {
+  return <span className="inline-block w-2.5 h-2.5 rounded-full border-[1.5px]" style={{ borderColor: c }} />
 }

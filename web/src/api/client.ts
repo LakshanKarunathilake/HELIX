@@ -1,4 +1,4 @@
-import type { AdminUser, Adjudication, AgreementData, BulkResult, AppInfo, Candidate, DocumentMentions, FeedbackOptions, GraphConnection, GraphData, Invite, InviteCreated, KBConfig, LLMRerank, PanelName, ParsedFile, Progress, Reflection, ReviewData, ReviewRowContext, ReviewSummary, Role, RowData, SessionConfig, SessionList, SignupStatus, User } from '@/types'
+import type { AdminUser, Adjudication, AgreementData, AiInfo, CheckEvent, CheckRecord, DocumentCheck, BulkResult, AppInfo, Candidate, DocumentMentions, FeedbackOptions, GraphConnection, GraphData, Invite, InviteCreated, KBConfig, LLMRerank, PanelName, ParsedFile, Progress, Reflection, ReviewData, ReviewRowContext, ReviewSummary, Role, RowData, SessionConfig, SessionList, SignupStatus, User } from '@/types'
 
 const BASE = '/api'
 
@@ -218,7 +218,15 @@ export type RowProvenance = {
   panels?: PanelName[]      // feedback sessions only; frozen on first save
   llm_id?: string           // the LLM pick shown on the row (C4); frozen on first save
   llm_confidence?: number
+  // The id the screen pre-selected ('' = none). The new view always sends it, the old
+  // view never does; without it the server records no suggestion and no AI pick.
+  preselected_id?: string
+  ai_status_shown?: AiStatusShown
 }
+
+/** `_ai_status`: the AI answer's state when the mention opened, or `ready_late`: not
+ *  ready then, but shown on screen before the save (lib/provenance.ts aiStatusForSave). */
+export type AiStatusShown = AiInfo['status'] | 'ready_late'
 
 export const saveRow = (
   name: string,
@@ -228,17 +236,32 @@ export const saveRow = (
   provenance?: RowProvenance,
   // `auto: true` marks a script-written save (the Auto-annotate modal): the
   // decision log records it as `auto_annotate`, not as a human decision.
-  opts?: { auto?: boolean },
+  // `fill_same_word` / `split` are sent only when true.
+  opts?: { auto?: boolean; fill_same_word?: boolean; split?: boolean },
 ) =>
-  req<{ ok: boolean }>(`/sessions/${name}/rows/${idx}`, {
+  req<{ ok: boolean; filled?: number[]; unchanged?: boolean }>(`/sessions/${name}/rows/${idx}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ annotations, llm_used, ...provenance, ...(opts?.auto ? { auto: true } : {}) }),
+    body: JSON.stringify({ annotations, llm_used, ...provenance, ...(opts?.auto ? { auto: true } : {}),
+      ...(opts?.fill_same_word ? { fill_same_word: true } : {}),
+      ...(opts?.split ? { split: true } : {}),
+    }),
   })
+
+// ── annotation flow v2: live model and document check ────────────────────────
+
+export const askAi = (name: string, idx: number) =>
+  req<{ asked: number[]; pending: number[] }>(`/sessions/${name}/documents/ask-ai`, jsonInit('POST', { idx }))
+
+export const getDocumentCheck = (name: string, idx: number) =>
+  req<DocumentCheck>(`/sessions/${name}/documents/check?idx=${idx}`)
+
+export const postCheckEvent = (name: string, body: { idx: number; event: CheckEvent; row?: number; flagged?: number[] }) =>
+  req<CheckRecord>(`/sessions/${name}/documents/check`, jsonInit('POST', body))
 
 // ── per-decision feedback (Annotation Guide Sec. 8) ───────────────────────────
 
-/** `ai` adds C4's 10th hint ("The AI suggestion and its explanation"). */
+/** `ai` adds the 10th hint ("The AI suggestion and its explanation"). */
 export const getFeedbackOptions = (ai: boolean) =>
   req<FeedbackOptions>(`/feedback/options${ai ? '?ai=true' : ''}`)
 

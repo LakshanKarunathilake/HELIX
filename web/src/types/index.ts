@@ -75,6 +75,13 @@ export interface SessionConfig {
   enable_graph?: boolean
   review_mode?: boolean            // mode C: the AI pre-annotates, the human works a queue
   review_spotcheck_rate?: number   // fraction of auto-eligible rows sent as spot-checks
+  // Annotation flow v2 (admin-only settings)
+  suggestions_file?: string | null
+  same_word_fill?: 'skip' | 'off'
+  document_check?: boolean
+  check_unsure_quantile?: number
+  near_tie_llm?: boolean
+  near_tie_margin?: number
   graph?: GraphConnection | null
 }
 
@@ -181,6 +188,61 @@ export interface DocProgress {
   row_indices: number[]
 }
 
+/** The live model's answer on a near tie. */
+export interface AiInfo {
+  status: 'none' | 'pending' | 'ready' | 'unavailable'
+  pick: string
+  rationale: string
+  final_pick: string
+}
+
+/** The ranker's prepared suggestion for a row. */
+export interface Suggestion {
+  id: string
+  name: string
+  type: string
+  confidence: number | null
+  source: string
+  near_tie: boolean
+  unsure: boolean
+  ai: AiInfo | null
+}
+
+export interface CheckMention {
+  idx: number
+  label: string
+  span: string
+  selected: Record<string, string>
+  filled_from: number | null
+  head: number
+  confidence: number | null
+  near_tie: boolean
+  unsure: boolean
+  suggested_id: string
+  ai: AiInfo | null
+}
+
+/** Stored per person and document; lists are row indexes, times ISO strings ("" = unset). */
+export interface CheckRecord {
+  doc_id: string
+  opened_at: string
+  finished_at: string
+  flagged: number[]
+  opened: number[]
+  looks_right: number[]
+  changed: number[]
+}
+
+export type CheckEvent = 'open' | 'finish' | 'looks_right' | 'opened' | 'changed'
+
+export interface DocumentCheck {
+  doc_id: string
+  kb_names: string[]
+  unsure_cut: number | null
+  mentions: CheckMention[]
+  check: CheckRecord | null
+}
+
 export interface RowData {
   idx: number
   total: number
@@ -201,6 +263,8 @@ export interface RowData {
   review?: ReviewInfo | null
   /** Review-mode sessions: the AI accepted this row on its own — read-only, never saved. */
   ai_accepted?: boolean
+  /** The prepared suggestion for this row, if the session has one. */
+  suggestion?: Suggestion | null
 }
 
 /** A `review` row shows the AI's pick; a `spotcheck` row deliberately shows nothing. */

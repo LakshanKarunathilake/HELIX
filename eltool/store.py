@@ -25,8 +25,15 @@ PROVENANCE_COLS = ["_method", "_elapsed_ms", "_selected_rank", "_top1_id", "_con
 
 # Written once, on a row's first save, and immutable thereafter: Prev/Next
 # navigation re-saves a row, and the first encounter is the decision we measure.
+# Annotation flow v2: which prepared suggestion a row had and what the live
+# model said about it. Frozen with the rest of the provenance.
+SUGGESTION_PROVENANCE_COLS = ["_suggested_id", "_suggestion_source", "_ai_status", "_ai_pick"]
+# Annotation flow v2: on a same-word fill, the 0-based row index (as text) of the head
+# mention whose pick was copied; empty when the row was not filled or a person decided it.
+FILLED_FROM_COL = "_filled_from"
 FROZEN_PROVENANCE_COLS = ["_method", "_elapsed_ms", "_selected_rank", "_top1_id",
-                          "_condition", "_debug_gold_shown", "_llm_id", "_llm_confidence"]
+                          "_condition", "_debug_gold_shown", "_llm_id", "_llm_confidence"
+                          ] + SUGGESTION_PROVENANCE_COLS
 REVISION_COL = "_revisions"
 
 # Per-decision feedback (Annotation Guide Sec. 8). Opt-in per session via
@@ -98,6 +105,8 @@ def output_columns(
     provenance: bool = False,
     feedback: bool = False,
     llm: bool = False,
+    same_word: bool = False,
+    suggestion: bool = False,
 ) -> list[str]:
     cols = list(input_cols)
     if ANNOTATOR_COL not in cols:
@@ -108,7 +117,9 @@ def output_columns(
         if kb not in cols:
             cols.append(kb)
     extra = ((PROVENANCE_COLS if provenance else []) + (FEEDBACK_COLS if feedback else [])
-             + (LLM_PROVENANCE_COLS if llm else []))
+             + (LLM_PROVENANCE_COLS if llm else [])
+             + ([FILLED_FROM_COL] if same_word else [])
+             + (SUGGESTION_PROVENANCE_COLS if suggestion else []))
     for c in extra:
         if c not in cols:
             cols.append(c)
@@ -122,11 +133,14 @@ def load_output(
     provenance: bool = False,
     feedback: bool = False,
     llm: bool = False,
+    same_word: bool = False,
+    suggestion: bool = False,
 ) -> pd.DataFrame:
     """The output dataframe as it would be saved, reconciled against the current
     input columns + KB names. Reads only: nothing is created or rewritten."""
     cols = output_columns(list(input_df.columns), kb_names,
-                          provenance=provenance, feedback=feedback, llm=llm)
+                          provenance=provenance, feedback=feedback, llm=llm,
+                          same_word=same_word, suggestion=suggestion)
 
     if Path(out_path).exists():
         existing = pd.read_csv(out_path, dtype=str, keep_default_na=False)
@@ -164,11 +178,14 @@ def init_output(
     provenance: bool = False,
     feedback: bool = False,
     llm: bool = False,
+    same_word: bool = False,
+    suggestion: bool = False,
 ) -> pd.DataFrame:
     """``load_output``, then save it (creating the file if needed). This writes:
     a caller serving requests must hold the write lock. Use ``load_output`` to read."""
     df = load_output(out_path, input_df, kb_names,
-                     provenance=provenance, feedback=feedback, llm=llm)
+                     provenance=provenance, feedback=feedback, llm=llm,
+                     same_word=same_word, suggestion=suggestion)
     save_output(out_path, df)
     return df
 

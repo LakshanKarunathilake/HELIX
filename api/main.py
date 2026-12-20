@@ -22,7 +22,7 @@ import uuid
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import pandas as pd
 import requests
@@ -41,9 +41,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from eltool.config import SLUG_RE, GraphConnection, KBConfig, SessionConfig
 from eltool import feedback as fb
 from eltool.provenance import classify_method
+from eltool.suggestions import session_suggestions, suggestion_payload, unsure_cut
 from eltool.review import review_payload
 from eltool.hosting import auth_enabled, check_neo4j_uri, check_outbound_url, cors_origins, hosted_mode
-from eltool import decisions, invites, limits, selfservice, userdb
+from eltool import checks, decisions, invites, limits, near_tie, same_word, selfservice, userdb
 from eltool.auth import (annotator_access, auth_gate, creator_access, csrf_gate, current_user,
                          require_admin, session_access, session_owner_access)
 from api import auth_routes, review_routes
@@ -58,11 +59,11 @@ from eltool.llm_reranker import LLMRerankError, LLMReranker
 from eltool.outbound import ADMIN, OutboundPolicy, policy_for
 from eltool.metrics import metrics
 from eltool.session import (
-    input_copy_path, list_sessions, output_csv_path, output_snapshot_path,
+    ai_answers_path, checks_path, input_copy_path, list_sessions, output_csv_path, output_snapshot_path,
     reflection_path, session_config_path, session_dir,
 )
 from eltool.store import (
-    ANNOTATOR_COL, CONFIDENCE_COL, HINT_COL, LLM_COL, MAX_CELL_CHARS, ROUTE_COL, copy_csv,
+    ANNOTATOR_COL, CONFIDENCE_COL, FILLED_FROM_COL, HINT_COL, LLM_COL, MAX_CELL_CHARS, ROUTE_COL, copy_csv,
     detect_delimiter, find_resume_index, init_output, load_input, load_output, next_revision,
     save_output, spreadsheet_safe_cell, write_feedback, write_row,
 )
@@ -83,7 +84,7 @@ _WRITE_LOCK = threading.Lock()
 # A hosted server publishes no API documentation.
 _NO_DOCS = ({"docs_url": None, "redoc_url": None, "openapi_url": None}
             if hosted_mode() else {})
-app = FastAPI(title="ELTool API", version="1.0", **_NO_DOCS)
+app = FastAPI(title="ELTool API", version="2.0.0", **_NO_DOCS)
 # Registered before CORS so CORS is the outer layer: a 401 or 403 from a gate still
 # carries CORS headers, and preflight requests never reach the gates. The last one
 # registered runs first, so a caller without a login gets 401 before the origin check.
@@ -1068,7 +1069,8 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
     df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
     if idx < 0 or idx >= len(df):
         raise HTTPException(404, "Row index out of range")
-    out_df = load_output(_out(name, user), df, [k.name for k in cfg.kbs])
+    out_df = load_output(_out(name, user), df, [k.name for k in cfg.kbs],
+                         same_word=_same_word_on(cfg), suggestion=_suggestion_cols_on(cfg))
     row = df.iloc[idx].fillna("").to_dict()
 
     context_text: str | None = None
@@ -1142,6 +1144,13 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
         if hint:
             feedback = {"hint": hint, "confidence": str(out_df.at[idx, CONFIDENCE_COL] or "")}
 
+    sugs = session_suggestions(name, cfg, df)
+    suggestion = suggestion_payload(
+        sugs.get(idx), unsure_cut(sugs, cfg.check_unsure_quantile), cfg)
+    if suggestion is not None and suggestion["near_tie"]:
+        suggestion["ai"] = near_tie.ai_info(
+            name, idx, suggestion["id"], near_tie.AiAnswerStore(ai_answers_path(name)))
+
     return {
         "idx": idx,
         "total": len(df),
@@ -1159,6 +1168,7 @@ def get_row(name: str, idx: int, user=Depends(session_access)):
         "review": review_payload(out_df, idx) if cfg.review_mode else None,
         # Mode C auto rows: shown read-only, never saved by the human.
         "ai_accepted": _ai_accepted(cfg, out_df, idx),
+        "suggestion": suggestion,
     }
 
 
@@ -1189,7 +1199,8 @@ def save_rows_batch(name: str, req: BatchAnnotateRequest, user=Depends(annotator
             _check_annotations(u.annotations, kb_names)
     with _WRITE_LOCK, metrics.timer("write.batch", name, rows=len(req.updates)), \
             _decision_log(user) as tx:
-        out_df = init_output(out_path, df, kb_names, who)
+        out_df = init_output(out_path, df, kb_names, who, same_word=_same_word_on(cfg),
+                             suggestion=_suggestion_cols_on(cfg))
         for u in req.updates:
             if u.idx < 0 or u.idx >= n or _ai_accepted(cfg, out_df, u.idx):
                 continue
@@ -1226,6 +1237,21 @@ class AnnotateRequest(BaseModel):
     # as a human decision. The flag can only lower trust (a human save that claims
     # to be a script is merely left out of agreement), so the client may set it.
     auto: bool = False
+    # Annotation flow v2. fill_same_word: copy this pick to the other mentions of
+    # the same word in the document (the server decides which rows may be written).
+    # split: a person's save of a filled row even when the value is unchanged.
+    # preselected_id / ai_status_shown: what the screen showed (Task 4). The new
+    # view always sends preselected_id (a string, "" when nothing was pre-selected);
+    # the old view never does, and shows neither the suggestion nor the AI answer.
+    fill_same_word: bool = False
+    split: bool = False
+    preselected_id: Cell | None = None
+    ai_status_shown: str | None = None
+
+
+def _same_word_on(cfg) -> bool:
+    """Same-word filling is available: setting not off and a document column exists."""
+    return cfg.same_word_fill != "off" and bool(cfg.doc_id_col)
 
 
 def _records_llm(cfg) -> bool:
@@ -1237,6 +1263,11 @@ def _records_provenance(cfg) -> bool:
     """Study sessions and review-mode (mode C) sessions log per-row provenance;
     review sessions need human time and method to measure the queue."""
     return bool(cfg.study_condition or cfg.review_mode)
+
+
+def _suggestion_cols_on(cfg) -> bool:
+    """The four suggestion columns exist: a prepared file and a recording session."""
+    return bool(cfg.suggestions_file) and _records_provenance(cfg)
 
 
 def _ai_accepted(cfg, out_df: pd.DataFrame, idx: int) -> bool:
@@ -1254,18 +1285,38 @@ _AI_WRITTEN_COLS = ("_llm_id", "_llm_confidence", "_llm_level", "_llm_label",
                     "_top1_id", "_rationale", "_route")
 
 
-def _provenance_for(cfg, req: AnnotateRequest) -> dict[str, str] | None:
+# The AI answer's state when the mention opened, or ready_late: not ready then,
+# but shown on screen before the save.
+_AI_STATUSES = ("none", "pending", "ready", "unavailable", "ready_late")
+_AI_SHOWN = ("ready", "ready_late")     # saved states in which the answer was shown
+
+
+def _provenance_for(cfg, req: AnnotateRequest, sug=None, ai_final: str | None = None,
+                    ai_pick: str = "") -> dict[str, str] | None:
     """Build the provenance row for a study or review session (None for ordinary ones)."""
     if not _records_provenance(cfg):
         return None
     selected = "|".join(req.annotations[k] for k in sorted(req.annotations))
+    # the screen's pre-selected pick is the reference only if the server knows it
+    known = {x for x in ((sug.suggested_id if sug else ""), ai_final or "",
+                         req.top1_id or "") if x}
+    pre = str(req.preselected_id or "")
+    reference = pre if pre and pre in known else (req.top1_id or "")
     return {
         "_method": classify_method(
             selected=selected,
             top1_id=req.top1_id or "",
             user_interacted=req.user_interacted,
             manual_entry=req.manual_entry,
+            reference_id=reference,
         ),
+        **({
+            "_suggested_id": sug.suggested_id if sug else "",
+            "_suggestion_source": sug.source if sug else "",
+            "_ai_status": (req.ai_status_shown
+                           if req.ai_status_shown in _AI_STATUSES else ""),
+            "_ai_pick": ai_pick or "",
+        } if _suggestion_cols_on(cfg) else {}),
         "_elapsed_ms": "" if req.elapsed_ms is None else str(req.elapsed_ms),
         "_selected_rank": "" if req.selected_rank is None else str(req.selected_rank),
         "_top1_id": req.top1_id or "",
@@ -1288,14 +1339,35 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
         _check_annotations(req.annotations, [k.name for k in cfg.kbs])
     out_path = _out(name, user)
     who = _who(cfg, user)
-    provenance = _provenance_for(cfg, req)
+    sug = session_suggestions(name, cfg, df).get(idx) if _suggestion_cols_on(cfg) else None
+    if sug is not None and (req.preselected_id is None
+                            or suggestion_payload(sug, None, cfg) is None):
+        # not shown to the person (C1, auto-select off, or the old view, which never
+        # sends preselected_id), so not recorded and not a reference; no _ai_pick either
+        sug = None
+    answer = (near_tie.AiAnswerStore(ai_answers_path(name)).get(idx)
+              if sug is not None else None)
+    if answer is not None and answer.status != "ready":
+        answer = None     # only a stored pick is recorded, and only it is a reference
+    provenance = _provenance_for(
+        cfg, req, sug=sug,
+        ai_final=near_tie.final_pick(sug.suggested_id, answer.ai_pick) if answer else None,
+        ai_pick=answer.ai_pick if answer else "")
     panels = fb.format_panels(req.panels) if cfg.collect_feedback else None
     with _WRITE_LOCK, _decision_log(user) as tx:   # atomic read-modify-write
         out_df = init_output(out_path, df, [k.name for k in cfg.kbs], who,
                              provenance=_records_provenance(cfg),
-                             feedback=cfg.collect_feedback, llm=_records_llm(cfg))
+                             feedback=cfg.collect_feedback, llm=_records_llm(cfg),
+                             same_word=_same_word_on(cfg),
+                             suggestion=_suggestion_cols_on(cfg))
         if _ai_accepted(cfg, out_df, idx):
             raise HTTPException(409, AI_ACCEPTED_MSG)
+        filled_col = FILLED_FROM_COL in out_df.columns
+        was_filled = filled_col and bool(str(out_df.at[idx, FILLED_FROM_COL] or "").strip())
+        if was_filled and not req.split and all(
+                str(out_df.at[idx, kb] or "").strip() == str(val or "").strip()
+                for kb, val in req.annotations.items() if kb in out_df.columns):
+            return {"ok": True, "filled": [], "unchanged": True}   # a fill stands: no write, no log
         if cfg.review_mode and provenance:
             # Mode C: the pre-annotation pass wrote these; the human's first save
             # must not replace them with the client's (usually empty) values.
@@ -1313,9 +1385,33 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
                    elapsed_ms=_int_or_none(prov.get("_elapsed_ms")),
                    selected_rank=_int_or_none(prov.get("_selected_rank")),
                    revision=next_revision(out_df, idx, provenance))
+        if was_filled:
+            # A person decided this row now. Cleared before write_row, so the value
+            # and the cleared flag land in one write (no crash window).
+            out_df.at[idx, FILLED_FROM_COL] = ""
         write_row(out_path, out_df, idx, who, req.annotations,
                   llm_used=req.llm_used, provenance=provenance, panels=panels)
-    return {"ok": True}
+        filled: list[int] = []
+        if req.fill_same_word and _same_word_on(cfg) and len(cfg.kbs) == 1:
+            kb = cfg.kbs[0].name
+            head_map = same_word.heads(df, cfg.doc_id_col, cfg.label_column)
+            if head_map.get(idx) == idx and str(out_df.at[idx, kb] or "").strip():
+                value = str(out_df.at[idx, kb])
+                filled = same_word.fill_targets(
+                    out_df, same_word.repeats(head_map, idx), kb)
+                for r in filled:
+                    if tx:
+                        before = _layer_values(out_df, r, [kb])
+                        tx.add(name, r, user.id, "auto_annotate", "batch",
+                               {kb: value}, before, method="same_word")
+                    out_df.at[r, kb] = value
+                    out_df.at[r, FILLED_FROM_COL] = str(idx)
+                    out_df.at[r, ANNOTATOR_COL] = who
+                    if "_condition" in out_df.columns and cfg.study_condition:
+                        out_df.at[r, "_condition"] = cfg.study_condition
+        if filled:
+            save_output(out_path, out_df)           # one write for all fills
+    return {"ok": True, "filled": filled}
 
 
 # ── per-decision feedback (Annotation Guide Sec. 8) ─────────────────────────────
@@ -1323,6 +1419,22 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
 @app.get("/api/feedback/options")
 def feedback_options(ai: bool = False):
     return fb.options(include_ai=ai)
+
+
+def _ai_answer_ready(name: str, idx: int, out_path: Path) -> bool:
+    """True when the AI's answer for this row was ready: stored by the session,
+    or recorded as shown (ready or ready_late) in this person's saved layer."""
+    stored = near_tie.AiAnswerStore(ai_answers_path(name)).all().get(idx)
+    if stored is not None and stored.status == "ready":
+        return True
+    if out_path.exists():
+        try:
+            layer = pd.read_csv(out_path, dtype=str, keep_default_na=False)
+        except Exception:
+            return False
+        if "_ai_status" in layer.columns and 0 <= idx < len(layer):
+            return layer.at[idx, "_ai_status"] in _AI_SHOWN
+    return False
 
 
 class FeedbackRequest(BaseModel):
@@ -1337,7 +1449,9 @@ def save_feedback(name: str, idx: int, req: FeedbackRequest, user=Depends(annota
     cfg = _load_cfg(name)
     if not cfg.collect_feedback:
         raise HTTPException(400, "This session does not collect feedback.")
-    if req.hint not in fb.hint_codes(include_ai=cfg.enable_llm_rerank):
+    ai_ok = (req.hint == fb.AI_SUGGESTION[0] and cfg.near_tie_llm
+             and _ai_answer_ready(name, idx, _out(name, user)))
+    if req.hint not in fb.hint_codes(include_ai=cfg.enable_llm_rerank) and not ai_ok:
         raise HTTPException(422, f"Unknown hint: {req.hint}")
     if req.confidence not in fb.CONFIDENCE_CODES:
         raise HTTPException(422, f"Unknown confidence: {req.confidence}")
@@ -1377,8 +1491,17 @@ def save_reflection(name: str, req: ReflectionRequest, user=Depends(annotator_ac
     cfg = _load_cfg(name)
     if not cfg.collect_feedback:
         raise HTTPException(400, "This session does not collect feedback.")
+    # enable_llm_rerank: the ten codes, as before. near_tie_llm alone: the new view
+    # ranks ten and the old view (unchanged, keyed on enable_llm_rerank) nine, so
+    # either is accepted. Neither: nine.
     try:
-        fb.validate_reflection_ranking(req.ranking, include_ai=cfg.enable_llm_rerank)
+        if cfg.near_tie_llm and not cfg.enable_llm_rerank:
+            try:
+                fb.validate_reflection_ranking(req.ranking, include_ai=True)
+            except ValueError:
+                fb.validate_reflection_ranking(req.ranking, include_ai=False)
+        else:
+            fb.validate_reflection_ranking(req.ranking, include_ai=cfg.enable_llm_rerank)
     except ValueError as e:
         raise HTTPException(422, str(e))
     record = {
@@ -2153,6 +2276,128 @@ def document_mentions(name: str, idx: int = -1, doc_id: str = "",
             "selected": {kb: str(out_df.at[i, kb] or "") for kb in kb_names},
         })
     return {"doc_id": doc_id, "kb_names": kb_names, "mentions": mentions}
+
+
+
+def _check_doc(name: str, idx: int):
+    """(cfg, input df, doc_id, rows of the document) for the check endpoints."""
+    cfg = _load_cfg(name)
+    if not cfg.doc_id_col:
+        raise HTTPException(400, "This session has no doc_id_col configured.")
+    df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
+    if idx < 0 or idx >= len(df):
+        raise HTTPException(404, "Row index out of range")
+    doc_id = str(df.iloc[idx].get(cfg.doc_id_col, "")).strip()
+    same = df.index[df[cfg.doc_id_col].astype(str).str.strip() == doc_id].tolist()
+    return cfg, df, doc_id, same
+
+
+@app.get("/api/sessions/{name}/documents/check")
+def document_check(name: str, idx: int = -1, user=Depends(session_access)):
+    """Everything the end-of-document check shows: each mention with the caller's
+    pick, its same-word head, the suggestion fields the row screen uses, and the
+    caller's check record (None before the first event)."""
+    cfg, df, doc_id, same = _check_doc(name, idx)
+    kb_names = [k.name for k in cfg.kbs]
+    out_df = load_output(_out(name, user), df, kb_names,
+                         same_word=_same_word_on(cfg), suggestion=_suggestion_cols_on(cfg))
+    head_map = same_word.heads(df, cfg.doc_id_col, cfg.label_column)
+    sugs = session_suggestions(name, cfg, df)
+    cut = unsure_cut(sugs, cfg.check_unsure_quantile)
+    store = near_tie.AiAnswerStore(ai_answers_path(name))
+    mentions = []
+    for i in same:
+        row = df.iloc[i].fillna("").to_dict()
+        filled = (str(out_df.at[i, FILLED_FROM_COL] or "").strip()
+                  if FILLED_FROM_COL in out_df.columns else "")
+        sug = suggestion_payload(sugs.get(i), cut, cfg)
+        ai = None
+        if sug is not None and sug["near_tie"]:
+            ai = near_tie.ai_info(name, i, sug["id"], store)
+        mentions.append({
+            "idx": int(i),
+            "label": str(row.get(cfg.label_column, "")),
+            "span": str(row.get(cfg.span_col, "") or "") if cfg.span_col else "",
+            "selected": {kb: str(out_df.at[i, kb] or "") for kb in kb_names},
+            "filled_from": int(filled) if filled.lstrip("-").isdigit() else None,
+            "head": int(head_map.get(i, i)),
+            "confidence": sug["confidence"] if sug else None,
+            "near_tie": bool(sug["near_tie"]) if sug else False,
+            "unsure": bool(sug["unsure"]) if sug else False,
+            "suggested_id": sug["id"] if sug else "",
+            "ai": ai,
+        })
+    return {"doc_id": doc_id, "kb_names": kb_names, "unsure_cut": cut, "mentions": mentions,
+            "check": checks.read_check(checks_path(name, user.id if user else None), doc_id)}
+
+
+class CheckEventRequest(BaseModel):
+    idx: int
+    event: Literal["open", "finish", "looks_right", "opened", "changed"]
+    row: int | None = None
+    flagged: list[int] | None = None
+
+
+@app.post("/api/sessions/{name}/documents/check")
+def document_check_event(name: str, req: CheckEventRequest, user=Depends(annotator_access)):
+    """Store one thing the annotator did on the check screen. Never touches the
+    annotation layer."""
+    _, _, doc_id, same = _check_doc(name, req.idx)
+    row = None
+    if req.event in ("looks_right", "opened", "changed"):
+        if req.row is None:
+            raise HTTPException(400, "This event needs a row.")
+        if req.row not in same:
+            raise HTTPException(400, "Row is not in this document.")
+        row = req.row
+    flagged = req.flagged if req.event == "open" else None
+    if flagged is not None and any(i not in same for i in flagged):
+        raise HTTPException(400, "A flagged row is not in this document.")
+    with _WRITE_LOCK:
+        return checks.apply_event(checks_path(name, user.id if user else None),
+                                  doc_id, req.event, row, flagged)
+
+class AskAiRequest(BaseModel):
+    idx: int
+
+
+def _asks_live_model(cfg: SessionConfig) -> bool:
+    """The session asks its model on near ties (spec 5.10): never in C1, and
+    only through the OpenAI-compatible provider."""
+    return bool(cfg.near_tie_llm and cfg.study_condition != "C1"
+                and cfg.llm_provider == "openai")
+
+
+@app.post("/api/sessions/{name}/documents/ask-ai")
+def ask_ai(name: str, req: AskAiRequest, user=Depends(annotator_access)):
+    """Ask the session's model, in the background, about the near-tie rows of
+    the document of row ``idx`` that have no answer yet. Returns at once: the
+    rows queued now, and the document's near-tie rows still waiting."""
+    cfg = _load_cfg(name)
+    if not _asks_live_model(cfg):
+        return {"asked": [], "pending": []}
+    df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
+    if not 0 <= req.idx < len(df):
+        raise HTTPException(404, "Row index out of range")
+    rows = [req.idx]
+    if cfg.doc_id_col:
+        doc_id = str(df.iloc[req.idx].get(cfg.doc_id_col, "")).strip()
+        if doc_id:
+            rows = df.index[df[cfg.doc_id_col].astype(str).str.strip() == doc_id].tolist()
+    sugs = session_suggestions(name, cfg, df)
+    near = [sugs[i] for i in rows
+            if i in sugs and (suggestion_payload(sugs[i], None, cfg) or {}).get("near_tie")]
+    # a self-service session's policy: its own key and limits, never the server's
+    policy = policy_for(name)
+
+    def client() -> LLMReranker:
+        return _get_reranker(cfg.llm_model, cfg.llm_top_n, cfg.llm_prompt, cfg.llm_api_key,
+                             provider=cfg.llm_provider, base_url=cfg.llm_base_url,
+                             policy=policy)
+
+    asker = near_tie.asker_for(name)
+    asked = asker.ask(near, near_tie.AiAnswerStore(ai_answers_path(name)), client)
+    return {"asked": asked, "pending": [s.row_idx for s in near if asker.is_pending(s.row_idx)]}
 
 
 # ── KB test ───────────────────────────────────────────────────────────────────

@@ -17,7 +17,7 @@ interface Props {
  * that decided it, then how sure the annotator is. Shown after the save, so it
  * never counts toward the measured decision time.
  *
- * Keys: 1–9 pick the hint (0 picks the 10th, C4's AI hint), then 1–3 pick
+ * Keys: 1–9 pick the hint (0 picks the 10th, the AI hint), then 1–3 pick
  * confidence. Backspace goes back.
  */
 export function FeedbackPrompt({ term, options, initial, onSubmit, onCancel }: Props) {
@@ -44,7 +44,7 @@ export function FeedbackPrompt({ term, options, initial, onSubmit, onCancel }: P
       if (e.key === 'Backspace' && hint) { setHint(null); return }
       if (!/^[0-9]$/.test(e.key)) return
       const n = Number(e.key)
-      // "0" is the 10th hint (C4's AI suggestion); it never picks a confidence.
+      // "0" is the 10th hint (the AI suggestion); it never picks a confidence.
       if (!hint) {
         const i = n === 0 ? 9 : n - 1
         if (i < options.hints.length) setHint(options.hints[i].code)
@@ -77,7 +77,9 @@ export function FeedbackPrompt({ term, options, initial, onSubmit, onCancel }: P
           {!hint ? (
             <div className="space-y-1">
               {options.hints.map((h, i) => {
-                const ai = i === 9   // C4 only: the AI suggestion, bound to key 0
+                // The AI suggestion, bound to key 0: offered in C4 (enable_llm_rerank) and, in the
+                // new view, on C3 rows where the AI's answer was shown.
+                const ai = i === 9
                 return (
                   <button
                     key={h.code}
@@ -98,7 +100,7 @@ export function FeedbackPrompt({ term, options, initial, onSubmit, onCancel }: P
                     {h.label}
                     {ai && (
                       <span className="ml-auto text-[11px] font-semibold text-violet-800 bg-violet-100 rounded-full px-2">
-                        C4 only
+                        AI
                       </span>
                     )}
                   </button>
