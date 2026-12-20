@@ -216,9 +216,11 @@ def coverage(df: pd.DataFrame, kb_col: str) -> list[dict]:
     rows = []
     for (session, user), g in df.groupby(["_session", "_user"], sort=True):
         done = _answered(g, kb_col)
-        program = int(_by_program(done).sum())
+        fill = _text(done, "_filled_from") != ""          # same-word fills, apart as in summarise
+        program = int((_by_program(done) & ~fill).sum())
         rows.append({"session": session, "user": user, "mentions": len(g),
-                     "human": len(done) - program, "script_only": program})
+                     "human": len(done) - program - int(fill.sum()), "script_only": program,
+                     "filled": int(fill.sum())})
     return rows
 
 
@@ -461,9 +463,11 @@ def main() -> None:
     df, kb_col = load(args.prefix, args.sessions_dir, args.exclude_user)
     res = summarise(df, kb_col)
 
-    print("files read (session, annotator id, decided by a person, by a program only, of all)")
+    print("files read (session, annotator id, decided by a person, by a program only, "
+          "same-word fills, of all)")
     for c in coverage(df, kb_col):
-        print(f"  {c['session']:16}{c['user'] or '-':>5}{c['human']:>6}{c['script_only']:>6}{c['mentions']:>6}")
+        print(f"  {c['session']:16}{c['user'] or '-':>5}{c['human']:>6}{c['script_only']:>6}"
+              f"{c['filled']:>6}{c['mentions']:>6}")
     print()
 
     hdr = f"{'cond':6}{'n':>5}{'base':>8}{'human':>8}{'delta':>8}{'resc':>6}{'brok':>6}{'med s':>8}{'mins':>7}{'revis':>7}"

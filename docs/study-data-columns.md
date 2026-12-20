@@ -28,7 +28,7 @@ change it.
 | Column | Meaning |
 |---|---|
 | `_auto_match_id` | The concept Auto-match had stored before any human decision |
-| `_last_method` | Label of the latest change; `same_word` when a same-word fill copied the head's pick (see `_filled_from` in `docs/annotation-flow-v2-columns.md`) |
+| `_last_method` | Label of the latest change by a person, or `same_word` when a same-word fill copied the head's pick (see `_filled_from` in `docs/annotation-flow-v2-columns.md`); empty on a row only Auto-match or Auto-annotate has set (`_method` says so), and Auto-match after a person's decision sets `auto_match` |
 | `_revisions` | Number of later saves by the annotator |
 
 **Labels in `_method`.** `auto_accept`: the countdown ran out. `user_accept`: Next (Save & next on the new

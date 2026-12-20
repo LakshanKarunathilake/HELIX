@@ -253,6 +253,20 @@ describe('AnnotateV2', () => {
     expect(vi.mocked(api.saveRow).mock.calls[0][4]).toMatchObject({ trigger: 'next', user_interacted: true })
   })
 
+  it('a retried search replaces the failure it recorded', async () => {
+    fx.suggestion[0] = sug('C1')
+    setup()
+    vi.mocked(api.getCandidates).mockRejectedValueOnce(new Error('search down'))
+    renderPage()
+    fireEvent.click(await screen.findByText('retry'))
+    await waitFor(() => expect(card('C2')).not.toBeNull())
+    fireEvent.click(saveButton())
+    await waitFor(() => expect(api.saveRow).toHaveBeenCalled())
+    expect(vi.mocked(api.saveRow).mock.calls[0][4]).toMatchObject({
+      search_failed: false, candidates: [{ id: 'C1', score: 0.9 }, { id: 'C2', score: 0.95 }, { id: 'C3', score: 0.5 }],
+    })
+  })
+
   it('the countdown saves the untouched pick as countdown', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     fx.suggestion[0] = sug('C1')

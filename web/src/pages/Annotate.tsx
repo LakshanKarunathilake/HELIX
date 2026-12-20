@@ -1248,6 +1248,9 @@ export function Annotate() {
               // otherwise Next would save the old id back over it.
               const id = changes[rowIdx]
               if (id !== undefined) {
+                // The value now comes from the document view, not from a change on this
+                // screen: Next on it is not a change (as when closing reloads the row).
+                touchedRef.current = false
                 const apply = (prev: Record<string, string>) => {
                   const next = { ...prev }
                   if (id) next[activeKb.name] = id

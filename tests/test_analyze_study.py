@@ -478,5 +478,15 @@ def test_the_hosted_servers_layers_are_read_one_per_annotator(tmp_path, monkeypa
     assert df[["_session", "_user", "umls"]].values.tolist() == [["p-1-c1", "7", "A"], ["p-1-c3", "8", "B"]]
     assert df["_condition"].tolist() == ["C1", "C3"]      # an old blank is filled from the session
     assert A.coverage(df, "umls") == [
-        {"session": "p-1-c1", "user": "7", "mentions": 1, "human": 1, "script_only": 0},
-        {"session": "p-1-c3", "user": "8", "mentions": 1, "human": 0, "script_only": 1}]
+        {"session": "p-1-c1", "user": "7", "mentions": 1, "human": 1, "script_only": 0, "filled": 0},
+        {"session": "p-1-c3", "user": "8", "mentions": 1, "human": 0, "script_only": 1, "filled": 0}]
+
+
+def test_coverage_lists_same_word_fills_apart_from_program_rows():
+    import eval.analyze_study as A
+    rows = [{**new_row("m1", "C3", "", "A", "A"), "_filled_from": ""},
+            {**new_row("m2", "C3", "", "A", "A", method=""), "_filled_from": "0"},   # a fill
+            {**new_row("m3", "C3", "", "B", "A", method="auto_match"), "_filled_from": ""}]
+    df = pd.DataFrame(rows).assign(_session="p-1-c3", _user="8")
+    assert A.coverage(df, "umls") == [
+        {"session": "p-1-c3", "user": "8", "mentions": 3, "human": 1, "script_only": 1, "filled": 1}]

@@ -168,15 +168,16 @@ export function MentionScreen({
   // the countdown, and on a mention that opens with a saved value) it is what a save reports
   // as user_interacted, so Save & next on an untouched pick reads as accepting it.
   const touchedRef = useRef(false)
-  // How long the search took, once its list (or its error) arrived.
+  // How long the search took, once its list (or its error) arrived. The latest answer
+  // counts: a retry after a failure replaces it, as on the old screen.
   const searchRef = useRef<{ ms: number; failed: boolean } | null>(null)
   useEffect(() => {
-    if (searchRef.current || !(candQ.isSuccess || candQ.isError)) return
+    if (!(candQ.isSuccess || candQ.isError)) return
     searchRef.current = {
       ms: performance.now() - rowStartRef.current,
       failed: candQ.isError || !!candQ.data?.error,
     }
-  }, [candQ.isSuccess, candQ.isError])
+  }, [candQ.dataUpdatedAt, candQ.errorUpdatedAt])
   const awayRef = useRef(new Stopwatch())      // page hidden or out of focus
   useEffect(() => {
     const check = () => awayRef.current.set(document.hidden || !document.hasFocus())

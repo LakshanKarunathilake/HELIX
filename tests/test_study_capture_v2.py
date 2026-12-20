@@ -16,6 +16,10 @@ SHOWN = [{"id": "C1", "score": 0.91}, {"id": "C2", "score": 0.9}]
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
+    return _make(tmp_path, monkeypatch)
+
+
+def _make(tmp_path, monkeypatch, **extra):
     monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path)
     sdir = tmp_path / NAME
     sdir.mkdir(parents=True)
@@ -28,7 +32,7 @@ def env(tmp_path, monkeypatch):
     (sdir / "session.json").write_text(json.dumps({
         "session_name": NAME, "annotator": "ann", "input_path": str(inp), "delimiter": ",",
         "label_column": "entity_text", "doc_id_col": "document_id", "study_condition": "C3",
-        "kbs": [{"name": "UMLS", "endpoint_url": "http://127.0.0.1:8765/query"}]}))
+        "kbs": [{"name": "UMLS", "endpoint_url": "http://127.0.0.1:8765/query"}], **extra}))
     import api.main as main
     return TestClient(main.app), sdir / "annotated.csv"
 
@@ -97,3 +101,11 @@ def test_the_server_refuses_an_unknown_trigger(env):
     r = client.post(f"/api/sessions/{NAME}/rows/1",
                     json={"annotations": {"UMLS": "C1"}, "trigger": "keyboard"})
     assert r.status_code == 422
+
+
+
+def test_a_fill_made_while_the_gold_answer_is_shown_is_marked_like_its_head(tmp_path, monkeypatch):
+    client, path = _make(tmp_path, monkeypatch, debug_show_gold=True)
+    _save(client, 0, "C1", fill_same_word=True, **_v2("next"))
+    df = _layer(path)
+    assert (df.at[0, "_debug_gold_shown"], df.at[2, "_debug_gold_shown"]) == ("1", "1")

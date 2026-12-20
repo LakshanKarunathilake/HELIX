@@ -27,7 +27,7 @@ PROVENANCE_COLS = ["_method", "_elapsed_ms", "_selected_rank", "_top1_id", "_con
                    "_revisions", "_debug_gold_shown"]
 
 # Study sessions only (docs/study-data-columns.md); review-mode sessions log the ones above.
-STUDY_COLS = ["_trigger",          # what saved it: next, prev, countdown, document_view
+STUDY_COLS = ["_trigger",          # what saved it: next, prev, countdown, document_view, document_check
               "_first_id",         # the concept of the first human decision
               "_first_saved_at",   # when that was (UTC)
               "_candidates",       # the list on screen, in order: [[id, score], ...]

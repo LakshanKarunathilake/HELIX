@@ -1471,6 +1471,8 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
                         out_df.at[r, "_condition"] = cfg.study_condition
                     if LAST_METHOD_COL in out_df.columns:     # study sessions
                         out_df.at[r, LAST_METHOD_COL] = "same_word"
+                    if "_debug_gold_shown" in out_df.columns:  # the copy saw what the head saw
+                        out_df.at[r, "_debug_gold_shown"] = "1" if cfg.debug_show_gold else "0"
         if filled:
             save_output(out_path, out_df)           # one write for all fills
     return {"ok": True, "filled": filled}
