@@ -28,7 +28,7 @@ export interface MentionScreenProps {
   /** A dialog of the page is open: it owns the keyboard and the countdown waits. */
   paused: boolean
   /** Called once after a successful save; the page decides where to go and handles its own failures. */
-  onSaved: (idx: number, row: RowData) => void
+  onSaved: (idx: number, row: RowData, info: { aiShown: boolean }) => void
   /** Saved, but the page could not work out the next step: offer Try again (never another save). */
   stalled: boolean
   onRetry: () => void
@@ -74,6 +74,9 @@ export function MentionScreen({
   const cands = candQ.data
   const sug = row?.suggestion ?? null
   const ai = sug?.ai ?? null
+  // The AI's answer counts as shown once it was 'ready' while this mention was on screen.
+  const aiShownRef = useRef(false)
+  if (ai?.status === 'ready') aiShownRef.current = true
 
   // ── the document: same word, position, picks so far ────────────────────
   const me = doc?.mentions.find(m => m.idx === idx)
@@ -239,7 +242,7 @@ export function MentionScreen({
     }
     // Saved. busyRef stays set, so this screen never saves the row a second time
     // (that would log a revision the person never made); the page moves on.
-    onSaved(idx, row)
+    onSaved(idx, row, { aiShown: aiShownRef.current })
   }
   const saveRef = useRef(save)
   saveRef.current = save

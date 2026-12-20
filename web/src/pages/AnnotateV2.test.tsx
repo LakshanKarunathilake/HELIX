@@ -539,4 +539,77 @@ describe('AnnotateV2', () => {
     await waitFor(() => expect(screen.getByTestId('mention-label')).toHaveTextContent('glucose'))
     expect(api.saveFeedback).toHaveBeenCalledWith('s', 0, 'context', 'sure')
   })
+
+  describe('the AI reason in the feedback prompt', () => {
+    const AI_LABEL = 'The AI suggestion and its explanation'
+    const optionsFor = (ai: boolean) => ({
+      hints: [{ code: 'context', label: 'The document context' },
+        ...(ai ? [{ code: 'ai_suggestion', label: AI_LABEL }] : [])],
+      confidence: [{ code: 'sure', label: 'Sure' }],
+    })
+    const prep = (over: Record<string, unknown> = {}) => {
+      setup({ collect_feedback: true, near_tie_llm: true, ...over })
+      vi.mocked(api.getFeedbackOptions).mockImplementation(async ai => optionsFor(!!ai))
+      vi.mocked(api.saveFeedback).mockResolvedValue({ ok: true })
+    }
+
+    it('lists it when the answer was ready at open', async () => {
+      fx.suggestion[0] = sug('C1', { near_tie: true })
+      fx.ai = aiInfo('ready', 'C1', 'C1', 'The context names the drug.')
+      prep()
+      renderPage()
+      await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+      fireEvent.click(saveButton())
+      expect(await screen.findByText('The document context')).toBeInTheDocument()
+      expect(screen.getByText(AI_LABEL)).toBeInTheDocument()
+    })
+
+    it('lists it when the answer arrived while the mention was on screen', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true })
+      fx.suggestion[0] = sug('C1', { near_tie: true })
+      fx.ai = aiInfo('pending')
+      prep()
+      renderPage()
+      await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+      fx.ai = aiInfo('ready', 'C2', 'C2')
+      await act(async () => { await vi.advanceTimersByTimeAsync(3100) })
+      await screen.findByText('Use this')
+      fireEvent.click(saveButton())
+      expect(await screen.findByText('The document context')).toBeInTheDocument()
+      expect(screen.getByText(AI_LABEL)).toBeInTheDocument()
+    })
+
+    it.each(['none', 'unavailable'] as const)('leaves it out when the AI status was %s', async status => {
+      fx.suggestion[0] = sug('C1', { near_tie: true })
+      fx.ai = aiInfo(status)
+      prep()
+      renderPage()
+      await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+      fireEvent.click(saveButton())
+      expect(await screen.findByText('The document context')).toBeInTheDocument()
+      expect(screen.queryByText(AI_LABEL)).toBeNull()
+    })
+
+    it('leaves it out on a mention that is not a near tie', async () => {
+      fx.suggestion[0] = sug('C1')
+      prep()
+      renderPage()
+      await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+      fireEvent.click(saveButton())
+      expect(await screen.findByText('The document context')).toBeInTheDocument()
+      expect(screen.queryByText(AI_LABEL)).toBeNull()
+    })
+
+    it('asks for no feedback when collect_feedback is off', async () => {
+      fx.suggestion[0] = sug('C1', { near_tie: true })
+      fx.ai = aiInfo('ready', 'C1', 'C1')
+      prep({ collect_feedback: false })
+      renderPage()
+      await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+      fireEvent.click(saveButton())
+      await waitFor(() => expect(screen.getByTestId('mention-label')).toHaveTextContent('glucose'))
+      expect(api.getFeedbackOptions).not.toHaveBeenCalled()
+      expect(screen.queryByText(AI_LABEL)).toBeNull()
+    })
+  })
 })

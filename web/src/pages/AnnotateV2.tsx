@@ -36,13 +36,23 @@ export function AnnotateV2() {
 
   // ── per-decision feedback and reflection (as on the old screen) ─────────
   const collectFeedback = !!cfg?.collect_feedback
-  const aiHint = !!cfg?.enable_llm_rerank   // the old screen's rule; never true for this screen's sessions
-  const { data: feedbackOptions } = useQuery({
-    queryKey: ['feedback-options', aiHint],
-    queryFn: () => api.getFeedbackOptions(aiHint),
+  // The tenth reason (the AI's suggestion) is offered only on mentions where the AI's answer
+  // was shown; the end-of-session ranking has it whenever the session uses the AI notes.
+  const aiSession = !!cfg?.near_tie_llm || !!cfg?.enable_llm_rerank
+  const { data: optionsNine } = useQuery({
+    queryKey: ['feedback-options', false],
+    queryFn: () => api.getFeedbackOptions(false),
     enabled: collectFeedback,
     staleTime: Infinity,
   })
+  const { data: optionsTen } = useQuery({
+    queryKey: ['feedback-options', true],
+    queryFn: () => api.getFeedbackOptions(true),
+    enabled: collectFeedback && aiSession,
+    staleTime: Infinity,
+  })
+  const feedbackOptions = optionsNine
+  const reflectionOptions = aiSession ? optionsTen : optionsNine
   const { data: reflection } = useQuery({
     queryKey: ['reflection', sessionName],
     queryFn: () => api.getReflection(name),
@@ -52,10 +62,10 @@ export function AnnotateV2() {
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' })
   const [error, setError] = useState('')
   // After a save the row waits here for its hint and confidence before the page moves on.
-  const [pendingFeedback, setPendingFeedback] = useState<{ idx: number; term: string; then: Screen } | null>(null)
+  const [pendingFeedback, setPendingFeedback] = useState<{ idx: number; term: string; then: Screen; aiShown: boolean } | null>(null)
   const [showReflection, setShowReflection] = useState(false)
   // Saved, but where to go next could not be worked out (a request failed).
-  const [stalled, setStalled] = useState<{ idx: number; row: RowData } | null>(null)
+  const [stalled, setStalled] = useState<{ idx: number; row: RowData; aiShown: boolean } | null>(null)
   const askedDocs = useRef(new Set<string>())
   const lastAsk = useRef(new Map<number, number>())
   const startedFor = useRef<string | null>(null)
@@ -100,23 +110,23 @@ export function AnnotateV2() {
 
   // The step after a save. A failure here never re-saves the row: the mention screen
   // stays locked and offers Try again, which runs only this step.
-  const goOn = async (idx: number, row: RowData) => {
+  const goOn = async (idx: number, row: RowData, aiShown: boolean) => {
     setStalled(null)
     let next: Screen
     try {
       next = await afterSave(idx)
     } catch {
-      setStalled({ idx, row })
+      setStalled({ idx, row, aiShown })
       return
     }
-    if (collectFeedback && !row.feedback) setPendingFeedback({ idx, term: row.label, then: next })
+    if (collectFeedback && !row.feedback) setPendingFeedback({ idx, term: row.label, then: next, aiShown })
     else proceed(next)
   }
 
-  const onSaved = (idx: number, row: RowData) => {
+  const onSaved = (idx: number, row: RowData, info: { aiShown: boolean }) => {
     qc.invalidateQueries({ queryKey: ['progress', name] })
     qc.invalidateQueries({ queryKey: ['row', name, idx], refetchType: 'none' })
-    void goOn(idx, row)
+    void goOn(idx, row, info.aiShown)
   }
 
   const submitFeedback = async (hint: string, confidence: string) => {
@@ -205,7 +215,7 @@ export function AnnotateV2() {
           paused={!!pendingFeedback || showReflection}
           onSaved={onSaved}
           stalled={stalled?.idx === screen.idx}
-          onRetry={() => { if (stalled) void goOn(stalled.idx, stalled.row) }}
+          onRetry={() => { if (stalled) void goOn(stalled.idx, stalled.row, stalled.aiShown) }}
           reflection={collectFeedback ? { done: !!reflection, open: () => setShowReflection(true) } : undefined}
           onOpenCheck={checkOn && !pendingFeedback
             ? docId => { setStalled(null); setScreen({ kind: 'check', idx: screen.idx, docId }) }
@@ -235,14 +245,14 @@ export function AnnotateV2() {
         <FeedbackPrompt
           key={`feedback-${pendingFeedback.idx}`}
           term={pendingFeedback.term}
-          options={feedbackOptions}
+          options={pendingFeedback.aiShown && optionsTen ? optionsTen : feedbackOptions}
           onSubmit={submitFeedback}
         />
       )}
 
-      {showReflection && feedbackOptions && (
+      {showReflection && reflectionOptions && (
         <ReflectionModal
-          options={feedbackOptions}
+          options={reflectionOptions}
           existing={reflection}
           onClose={() => setShowReflection(false)}
           onSave={async (ranking, comment) => {

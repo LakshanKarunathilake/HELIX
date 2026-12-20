@@ -1411,6 +1411,22 @@ def feedback_options(ai: bool = False):
     return fb.options(include_ai=ai)
 
 
+def _ai_answer_ready(name: str, idx: int, out_path: Path) -> bool:
+    """True when the AI's answer for this row was ready: stored by the session,
+    or recorded as ready in this person's saved layer."""
+    stored = near_tie.AiAnswerStore(ai_answers_path(name)).all().get(idx)
+    if stored is not None and stored.status == "ready":
+        return True
+    if out_path.exists():
+        try:
+            layer = pd.read_csv(out_path, dtype=str, keep_default_na=False)
+        except Exception:
+            return False
+        if "_ai_status" in layer.columns and 0 <= idx < len(layer):
+            return layer.at[idx, "_ai_status"] == "ready"
+    return False
+
+
 class FeedbackRequest(BaseModel):
     hint: str
     confidence: str
@@ -1423,7 +1439,9 @@ def save_feedback(name: str, idx: int, req: FeedbackRequest, user=Depends(annota
     cfg = _load_cfg(name)
     if not cfg.collect_feedback:
         raise HTTPException(400, "This session does not collect feedback.")
-    if req.hint not in fb.hint_codes(include_ai=cfg.enable_llm_rerank):
+    ai_ok = (req.hint == fb.AI_SUGGESTION[0] and cfg.near_tie_llm
+             and _ai_answer_ready(name, idx, _out(name, user)))
+    if req.hint not in fb.hint_codes(include_ai=cfg.enable_llm_rerank) and not ai_ok:
         raise HTTPException(422, f"Unknown hint: {req.hint}")
     if req.confidence not in fb.CONFIDENCE_CODES:
         raise HTTPException(422, f"Unknown confidence: {req.confidence}")
@@ -1464,7 +1482,8 @@ def save_reflection(name: str, req: ReflectionRequest, user=Depends(annotator_ac
     if not cfg.collect_feedback:
         raise HTTPException(400, "This session does not collect feedback.")
     try:
-        fb.validate_reflection_ranking(req.ranking, include_ai=cfg.enable_llm_rerank)
+        fb.validate_reflection_ranking(
+            req.ranking, include_ai=cfg.enable_llm_rerank or cfg.near_tie_llm)
     except ValueError as e:
         raise HTTPException(422, str(e))
     record = {
