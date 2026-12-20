@@ -11,7 +11,20 @@ vi.mock('@/hooks/useAuth', () => ({
   AuthSpinner: () => <div>loading</div>,
   RequireRole: ({ children }: { children: unknown }) => children,
 }))
-vi.mock('@/pages/Annotate', () => ({ Annotate: () => <div>old annotate</div> }))
+// Like the real old page for this purpose: it subscribes to the same ['session', name]
+// query (which refetches on mount) and shows its own "Session not found" on an error.
+vi.mock('@/pages/Annotate', async () => {
+  const { useQuery } = await import('@tanstack/react-query')
+  const { useParams } = await import('react-router-dom')
+  const client = await import('@/api/client')
+  return {
+    Annotate: () => {
+      const { sessionName = '' } = useParams<{ sessionName: string }>()
+      const { isError } = useQuery({ queryKey: ['session', sessionName], queryFn: () => client.getSession(sessionName) })
+      return <div>{isError ? 'Session not found' : 'old annotate'}</div>
+    },
+  }
+})
 vi.mock('@/pages/AnnotateV2', () => ({ AnnotateV2: () => <div>new annotate</div> }))
 vi.mock('@/api/client', () => ({ getSession: vi.fn(), getSessions: vi.fn() }))
 
@@ -53,11 +66,14 @@ describe('AnnotateRoute', () => {
     wrap(<ViewProvider view="v2">{routes}</ViewProvider>, { path: '/annotate/s' })
     expect(await screen.findByText('new annotate')).toBeInTheDocument()
   })
-  it('renders the old page (with its own "Session not found") when the config fails to load', async () => {
+  it('shows the old page\'s "Session not found" and stops fetching when the config fails to load', async () => {
     vi.mocked(api.getSession).mockRejectedValue(new Error('Not found'))
     wrap(<ViewProvider view="v2">{routes}</ViewProvider>, { path: '/annotate/nope' })
-    expect(await screen.findByText('old annotate')).toBeInTheDocument()
+    expect(await screen.findByText('Session not found')).toBeInTheDocument()
+    await new Promise(r => setTimeout(r, 300))   // a loop would keep refetching and flip to the spinner
+    expect(screen.getByText('Session not found')).toBeInTheDocument()
     expect(screen.queryByText('loading')).toBeNull()
+    expect(vi.mocked(api.getSession).mock.calls.length).toBeLessThanOrEqual(4)
   })
   it('renders the old page in v2 for an ineligible session', async () => {
     vi.mocked(api.getSession).mockResolvedValue({ ...eligible, review_mode: true } as never)

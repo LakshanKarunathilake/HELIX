@@ -32,9 +32,12 @@ export function AnnotateRoute() {
   // Same key as the pages use, so the config is fetched once. If it cannot be loaded
   // (404, 403, ...), the old page shows its own "Session not found" instead of a spinner;
   // a failed background refetch keeps the config already loaded (and its page).
-  const { data: cfg, isError } = useQuery({ queryKey: ['session', sessionName], queryFn: () => api.getSession(sessionName) })
+  // The old page refetches this query on mount, and in react-query v5 that puts a query with
+  // no data back to pending (error null), which would show the spinner, unmount the old page,
+  // and loop. errorUpdateCount survives the refetch, so it latches the fallback.
+  const { data: cfg, errorUpdateCount } = useQuery({ queryKey: ['session', sessionName], queryFn: () => api.getSession(sessionName) })
   const page =
-    view === 'v1' || (isError && !cfg) ? <Annotate />
+    view === 'v1' || (!cfg && errorUpdateCount > 0) ? <Annotate />
       : !cfg ? <AuthSpinner /> : usesFlowV2(cfg) ? <AnnotateV2 /> : <Annotate />
   return (
     <RequireRole
