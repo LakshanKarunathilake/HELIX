@@ -147,7 +147,7 @@ function svgToPng(svg: string, w: number, h: number, scale: number): Promise<Blo
  */
 export function GraphPanel({ data, selectedId, onSelect, title = 'Graph neighborhood', width = 356, height = 300, onCollapse, suggestionIds, isolatedIds, aiIds, checkedIds, downloadable, onExpandCandidates }: Props) {
   const [hover, setHover] = useState<string | null>(null)
-  const svgRef = useRef<SVGSVGElement>(null)
+  const svgRef = useRef<SVGSVGElement>(null)   // before the early returns: an empty graph can fill up later
 
   // Touch has no hover, so the first tap on a node inspects it and the second selects it.
   const touch = useRef(false)

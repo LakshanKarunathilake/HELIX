@@ -9,6 +9,8 @@ swamped by which documents landed in which block (per-document Acc@1 sd is
 
 from __future__ import annotations
 
+import json
+
 import pandas as pd
 import pytest
 
@@ -380,3 +382,101 @@ def test_compare_leaves_out_filled_rows():
     assert s["ai_missing"] == 0
     assert s["human_acc1"] == pytest.approx(100.0)
     assert s["ai_only_right"] == 0 and s["human_only_right"] == 0
+# -- what was stored since 2026-12-16: who decided, what was shown, where the time went ----------
+
+def new_row(uid, cond, gold, pred, top1, method="user_confirm", **kw):
+    shown = kw.pop("shown", [top1, "OTHER"])
+    return {**row(uid, cond, gold, pred, top1, method=method), "_first_id": pred, "_auto_match_id": "",
+            "_candidates": json.dumps([[c, 0.9] for c in shown]), "_search_ms": "500",
+            "_docview_ms": "0", "_away_ms": "0", "_search_failed": "0", **kw}
+
+
+def test_what_auto_match_fixed_is_not_credited_to_the_annotator():
+    df = pd.DataFrame([
+        new_row("m1", "C3", "G", "G", "T", method="graph_accept", _auto_match_id="G"),
+        new_row("m2", "C3", "H", "H", "T", method="user_override", _auto_match_id="T"),
+        new_row("m3", "C3", "T", "G", "T", method="graph_accept", _auto_match_id="G"),
+    ])
+    s = summarise(df, kb_col="umls")["C3"]
+    assert (s["rescued"], s["rescued_by_graph"]) == (2, 1)
+    assert (s["broken"], s["broken_by_graph"]) == (1, 1)
+
+
+def test_rows_only_a_program_touched_are_reported_apart():
+    df = pd.DataFrame([
+        new_row("m1", "C3", "A", "A", "A"),
+        new_row("m2", "C3", "B", "X", "B", method="auto_match", _auto_match_id="X", _elapsed_ms=""),
+    ])
+    s = summarise(df, kb_col="umls")["C3"]
+    assert (s["n"], s["human_acc1"]) == (1, pytest.approx(100.0))
+    assert (s["script_only"], s["n_final"], s["final_acc1"]) == (1, 2, pytest.approx(50.0))
+
+
+def test_an_unreported_first_candidate_is_unknown_not_wrong():
+    df = pd.DataFrame([
+        new_row("m1", "C3", "A", "A", "A"),
+        {**new_row("m2", "C3", "B", "NIL", ""), "_candidates": ""},       # never reported
+        {**new_row("m3", "C3", "C", "NIL", ""), "_candidates": "[]"},     # the search found nothing
+        {**new_row("m4", "C3", "D", "NIL", ""), "_candidates": "[]", "_search_failed": "1"},
+    ])
+    s = summarise(df, kb_col="umls")["C3"]
+    assert (s["n"], s["unknown_top1"]) == (2, 2)
+    assert s["baseline_acc1"] == pytest.approx(50.0)
+
+
+def test_accuracy_is_split_by_whether_the_concept_was_offered():
+    df = pd.DataFrame([
+        new_row("m1", "C2", "A", "A", "A"),
+        new_row("m2", "C2", "B", "X", "T", shown=["T", "B"]),
+        new_row("m3", "C2", "C", "C", "T", shown=["T"]),
+    ])
+    s = summarise(df, kb_col="umls")["C2"]
+    assert s["offered_share"] == pytest.approx(200 / 3)
+    assert s["acc1_offered"] == pytest.approx(50.0)
+    assert s["acc1_not_offered"] == pytest.approx(100.0)
+
+
+def test_waiting_for_the_search_and_the_document_view_are_not_decision_time():
+    df = pd.DataFrame([new_row("m1", "C3", "A", "A", "A", _elapsed_ms="65000", _search_ms="5000",
+                               _docview_ms="50000", _away_ms="2000", _search_failed="1")])
+    s = summarise(df, kb_col="umls")["C3"]
+    assert (s["median_secs"], s["median_work_secs"]) == (pytest.approx(65.0), pytest.approx(10.0))
+    assert (s["search_failed"], s["away_mins"]) == (1, pytest.approx(2 / 60))
+
+
+def test_answers_changed_after_the_first_decision_are_counted():
+    df = pd.DataFrame([new_row("m1", "C3", "A", "A", "A", _first_id="Z"), new_row("m2", "C3", "B", "B", "B")])
+    assert summarise(df, kb_col="umls")["C3"]["changed_later"] == 1
+
+
+def test_a_programs_rows_are_not_compared_with_the_ai_as_human():
+    human = pd.DataFrame([new_row("m1", "C3", "A", "A", "A"), new_row("m2", "C3", "B", "B", "B", method="auto_match")])
+    ai = pd.DataFrame([{"mention_uid": "m1", "umls": "A"}, {"mention_uid": "m2", "umls": "B"}])
+    assert compare_human_ai(human, ai, "umls")["C3"]["n"] == 1
+
+
+def _hosted(tmp_path, name, cond, layers):
+    d = tmp_path / "sessions" / name
+    (d / "annotations").mkdir(parents=True)
+    (d / "session.json").write_text(json.dumps({"kbs": [{"name": "umls"}], "study_condition": cond}))
+    for user, rows in layers.items():
+        pd.DataFrame(rows).drop(columns=["gold_cui"]).to_csv(d / "annotations" / f"{user}.csv", index=False)
+
+
+def test_the_hosted_servers_layers_are_read_one_per_annotator(tmp_path, monkeypatch):
+    """User 8's answer has no method: only Auto-match ever left one blank, so it is not a
+    human decision."""
+    import eval.analyze_study as A
+    gold = tmp_path / "gold.csv"
+    pd.DataFrame({"mention_uid": ["m1"], "gold_cui": ["A"]}).to_csv(gold, index=False)
+    monkeypatch.setattr(A, "GOLD_FILE", gold)
+    _hosted(tmp_path, "p-1-c1", "C1", {7: [new_row("m1", "C1", "", "A", "A")]})
+    _hosted(tmp_path, "p-1-c3", "C3", {8: [{**new_row("m1", "", "", "B", "A", method="")}],
+                                      1: [new_row("m1", "C3", "", "A", "A")]})
+    df, kb = A.load("p", tmp_path / "sessions", exclude_users=["1"])
+    assert kb == "umls"
+    assert df[["_session", "_user", "umls"]].values.tolist() == [["p-1-c1", "7", "A"], ["p-1-c3", "8", "B"]]
+    assert df["_condition"].tolist() == ["C1", "C3"]      # an old blank is filled from the session
+    assert A.coverage(df, "umls") == [
+        {"session": "p-1-c1", "user": "7", "mentions": 1, "human": 1, "script_only": 0},
+        {"session": "p-1-c3", "user": "8", "mentions": 1, "human": 0, "script_only": 1}]
