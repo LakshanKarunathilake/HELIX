@@ -219,3 +219,36 @@ def test_missing_file_gives_no_suggestion(tmp_path, monkeypatch):
     client, path = _setup(tmp_path, monkeypatch)
     (tmp_path / NAME / "suggestions.csv").unlink()
     assert _get(client).json()["suggestion"] is None
+
+
+# ── what the old view's save records (it shows neither the suggestion nor the AI) ──
+
+def _with_ready_answer(tmp_path, monkeypatch):
+    from eltool.near_tie import AiAnswer, AiAnswerStore
+    client, path = _setup(tmp_path, monkeypatch, study_condition="C3", near_tie_llm=True)
+    AiAnswerStore(tmp_path / NAME / "ai_answers.csv").put(
+        AiAnswer(row_idx=0, status="ready", ai_pick="C5"))
+    return client, path
+
+
+def test_v1_save_records_no_suggestion_and_no_ai_pick(tmp_path, monkeypatch):
+    client, path = _with_ready_answer(tmp_path, monkeypatch)
+    _save(client, value="C1", top1_id="C5", user_interacted=True)   # no preselected_id
+    r = _row(path)
+    assert (r["_suggested_id"], r["_suggestion_source"], r["_ai_pick"]) == ("", "", "")
+    assert r["_method"] == "user_override"     # judged against the search's first candidate
+
+
+def test_v2_save_records_suggestion_and_ai_pick(tmp_path, monkeypatch):
+    client, path = _with_ready_answer(tmp_path, monkeypatch)
+    _save(client, value="C1", top1_id="C5", user_interacted=True, preselected_id="",
+          ai_status_shown="ready")
+    r = _row(path)
+    assert (r["_suggested_id"], r["_suggestion_source"], r["_ai_pick"]) == \
+        ("C1", "best-combination-r2", "C5")
+
+
+def test_ready_late_is_stored(tmp_path, monkeypatch):
+    client, path = _setup(tmp_path, monkeypatch, study_condition="C2")
+    _save(client, value="C1", top1_id="C5", ai_status_shown="ready_late", preselected_id="C1")
+    assert _row(path)["_ai_status"] == "ready_late"

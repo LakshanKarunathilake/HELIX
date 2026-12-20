@@ -69,6 +69,16 @@ def test_saved_ai_status_ready_accepts(tmp_path, monkeypatch):
     assert _fb(client, 1).status_code == 422
 
 
+def test_saved_ai_status_ready_late_accepts(tmp_path, monkeypatch):
+    client, sdir = _setup(tmp_path, monkeypatch)
+    path = sdir / "annotated.csv"
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    df["_ai_status"] = ["ready_late", "pending"]
+    df.to_csv(path, index=False)
+    assert _fb(client, 0).status_code == 200
+    assert _fb(client, 1).status_code == 422
+
+
 def test_off_sessions_refuse_even_with_ready_answer(tmp_path, monkeypatch):
     client, sdir = _setup(tmp_path, monkeypatch, near_tie_llm=False)
     _answer(sdir, 0, "ready")
@@ -84,8 +94,22 @@ def _rank(client, codes):
     return client.put(f"/api/sessions/{NAME}/reflection", json={"ranking": codes, "comment": ""})
 
 
-def test_reflection_codes_follow_near_tie_llm(tmp_path, monkeypatch):
+def test_reflection_near_tie_llm_accepts_ten_codes(tmp_path, monkeypatch):
     client, _ = _setup(tmp_path, monkeypatch)
+    nine = sorted(fb.hint_codes(False))
+    assert _rank(client, nine + [AI]).status_code == 200
+
+
+def test_reflection_near_tie_llm_accepts_the_old_views_nine_codes(tmp_path, monkeypatch):
+    # The old view (/v1) asks for nine codes unless enable_llm_rerank is on.
+    client, _ = _setup(tmp_path, monkeypatch)
+    nine = sorted(fb.hint_codes(False))
+    assert _rank(client, nine).status_code == 200
+    assert _rank(client, nine[:-1]).status_code == 422
+
+
+def test_reflection_enable_llm_rerank_needs_ten(tmp_path, monkeypatch):
+    client, _ = _setup(tmp_path, monkeypatch, enable_llm_rerank=True)
     nine = sorted(fb.hint_codes(False))
     assert _rank(client, nine).status_code == 422
     assert _rank(client, nine + [AI]).status_code == 200

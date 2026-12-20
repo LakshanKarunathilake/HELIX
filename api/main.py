@@ -1240,7 +1240,9 @@ class AnnotateRequest(BaseModel):
     # Annotation flow v2. fill_same_word: copy this pick to the other mentions of
     # the same word in the document (the server decides which rows may be written).
     # split: a person's save of a filled row even when the value is unchanged.
-    # preselected_id / ai_status_shown: what the screen showed (Task 4).
+    # preselected_id / ai_status_shown: what the screen showed (Task 4). The new
+    # view always sends preselected_id (a string, "" when nothing was pre-selected);
+    # the old view never does, and shows neither the suggestion nor the AI answer.
     fill_same_word: bool = False
     split: bool = False
     preselected_id: Cell | None = None
@@ -1283,7 +1285,10 @@ _AI_WRITTEN_COLS = ("_llm_id", "_llm_confidence", "_llm_level", "_llm_label",
                     "_top1_id", "_rationale", "_route")
 
 
-_AI_STATUSES = ("none", "pending", "ready", "unavailable")
+# The AI answer's state when the mention opened, or ready_late: not ready then,
+# but shown on screen before the save.
+_AI_STATUSES = ("none", "pending", "ready", "unavailable", "ready_late")
+_AI_SHOWN = ("ready", "ready_late")     # saved states in which the answer was shown
 
 
 def _provenance_for(cfg, req: AnnotateRequest, sug=None, ai_final: str | None = None,
@@ -1335,8 +1340,11 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
     out_path = _out(name, user)
     who = _who(cfg, user)
     sug = session_suggestions(name, cfg, df).get(idx) if _suggestion_cols_on(cfg) else None
-    if sug is not None and suggestion_payload(sug, None, cfg) is None:
-        sug = None    # not shown to the person, so not recorded and not a reference
+    if sug is not None and (req.preselected_id is None
+                            or suggestion_payload(sug, None, cfg) is None):
+        # not shown to the person (C1, auto-select off, or the old view, which never
+        # sends preselected_id), so not recorded and not a reference; no _ai_pick either
+        sug = None
     answer = (near_tie.AiAnswerStore(ai_answers_path(name)).get(idx)
               if sug is not None else None)
     if answer is not None and answer.status != "ready":
@@ -1377,10 +1385,12 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
                    elapsed_ms=_int_or_none(prov.get("_elapsed_ms")),
                    selected_rank=_int_or_none(prov.get("_selected_rank")),
                    revision=next_revision(out_df, idx, provenance))
+        if was_filled:
+            # A person decided this row now. Cleared before write_row, so the value
+            # and the cleared flag land in one write (no crash window).
+            out_df.at[idx, FILLED_FROM_COL] = ""
         write_row(out_path, out_df, idx, who, req.annotations,
                   llm_used=req.llm_used, provenance=provenance, panels=panels)
-        if was_filled:
-            out_df.at[idx, FILLED_FROM_COL] = ""    # a person decided this row now
         filled: list[int] = []
         if req.fill_same_word and _same_word_on(cfg) and len(cfg.kbs) == 1:
             kb = cfg.kbs[0].name
@@ -1399,8 +1409,8 @@ def save_row(name: str, idx: int, req: AnnotateRequest, user=Depends(annotator_a
                     out_df.at[r, ANNOTATOR_COL] = who
                     if "_condition" in out_df.columns and cfg.study_condition:
                         out_df.at[r, "_condition"] = cfg.study_condition
-        if was_filled or filled:
-            save_output(out_path, out_df)           # one write for the clear and all fills
+        if filled:
+            save_output(out_path, out_df)           # one write for all fills
     return {"ok": True, "filled": filled}
 
 
@@ -1413,7 +1423,7 @@ def feedback_options(ai: bool = False):
 
 def _ai_answer_ready(name: str, idx: int, out_path: Path) -> bool:
     """True when the AI's answer for this row was ready: stored by the session,
-    or recorded as ready in this person's saved layer."""
+    or recorded as shown (ready or ready_late) in this person's saved layer."""
     stored = near_tie.AiAnswerStore(ai_answers_path(name)).all().get(idx)
     if stored is not None and stored.status == "ready":
         return True
@@ -1423,7 +1433,7 @@ def _ai_answer_ready(name: str, idx: int, out_path: Path) -> bool:
         except Exception:
             return False
         if "_ai_status" in layer.columns and 0 <= idx < len(layer):
-            return layer.at[idx, "_ai_status"] == "ready"
+            return layer.at[idx, "_ai_status"] in _AI_SHOWN
     return False
 
 
@@ -1481,9 +1491,17 @@ def save_reflection(name: str, req: ReflectionRequest, user=Depends(annotator_ac
     cfg = _load_cfg(name)
     if not cfg.collect_feedback:
         raise HTTPException(400, "This session does not collect feedback.")
+    # enable_llm_rerank: the ten codes, as before. near_tie_llm alone: the new view
+    # ranks ten and the old view (unchanged, keyed on enable_llm_rerank) nine, so
+    # either is accepted. Neither: nine.
     try:
-        fb.validate_reflection_ranking(
-            req.ranking, include_ai=cfg.enable_llm_rerank or cfg.near_tie_llm)
+        if cfg.near_tie_llm and not cfg.enable_llm_rerank:
+            try:
+                fb.validate_reflection_ranking(req.ranking, include_ai=True)
+            except ValueError:
+                fb.validate_reflection_ranking(req.ranking, include_ai=False)
+        else:
+            fb.validate_reflection_ranking(req.ranking, include_ai=cfg.enable_llm_rerank)
     except ValueError as e:
         raise HTTPException(422, str(e))
     record = {

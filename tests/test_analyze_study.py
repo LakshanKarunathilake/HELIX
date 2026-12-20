@@ -365,3 +365,18 @@ def test_a_condition_with_only_filled_rows_still_gets_an_entry():
     assert s["n"] == 0 and s["filled"] == 2
     assert s["filled_acc1"] == pytest.approx(50.0)
     assert s["human_acc1"] is None and s["methods"] == {}
+
+
+def test_compare_leaves_out_filled_rows():
+    human = pd.DataFrame([_person("m1", "D1", "D1"), _filled("m2", "D2", "D2")])
+    ai = pd.DataFrame([
+        arow("m1", "C3", "D1", "D1"),
+        arow("m2", "C3", "D2", "D9"),
+    ])
+
+    s = compare_human_ai(human, ai, "umls")["C3"]
+
+    assert s["n"] == 1
+    assert s["ai_missing"] == 0
+    assert s["human_acc1"] == pytest.approx(100.0)
+    assert s["ai_only_right"] == 0 and s["human_only_right"] == 0

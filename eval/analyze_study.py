@@ -187,12 +187,16 @@ def compare_human_ai(human: pd.DataFrame, ai: pd.DataFrame, kb_col: str) -> dict
     """Paired human-vs-AI comparison per condition, joined on mention_uid.
 
     Only mentions with a non-empty answer on both sides count; human rows
-    annotated with the debug gold shown are dropped. Human-answered mentions
-    lacking an AI answer are reported as ``ai_missing``.
+    annotated with the debug gold shown are dropped, and so are same-word fills
+    (a non-empty ``_filled_from``), which are not a person's decision (as in
+    ``summarise``). Human-answered mentions lacking an AI answer are reported as
+    ``ai_missing``.
     """
     h = _answered(human, kb_col)
     if "_debug_gold_shown" in h.columns:
         h = h[h["_debug_gold_shown"].astype(str).str.strip() != "1"]
+    if "_filled_from" in h.columns:
+        h = h[h["_filled_from"].astype(str).str.strip() == ""]
     a = _answered(ai, kb_col).drop_duplicates(UID_COL, keep="last")
     a = a.set_index(UID_COL)
 

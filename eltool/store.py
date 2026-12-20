@@ -28,7 +28,8 @@ PROVENANCE_COLS = ["_method", "_elapsed_ms", "_selected_rank", "_top1_id", "_con
 # Annotation flow v2: which prepared suggestion a row had and what the live
 # model said about it. Frozen with the rest of the provenance.
 SUGGESTION_PROVENANCE_COLS = ["_suggested_id", "_suggestion_source", "_ai_status", "_ai_pick"]
-# Annotation flow v2: 1-based position of the head mention a same-word fill copied from.
+# Annotation flow v2: on a same-word fill, the 0-based row index (as text) of the head
+# mention whose pick was copied; empty when the row was not filled or a person decided it.
 FILLED_FROM_COL = "_filled_from"
 FROZEN_PROVENANCE_COLS = ["_method", "_elapsed_ms", "_selected_rank", "_top1_id",
                           "_condition", "_debug_gold_shown", "_llm_id", "_llm_confidence"

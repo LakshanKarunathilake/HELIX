@@ -152,3 +152,27 @@ def test_ordinary_session_auth_off_writes_filled_from(env):
     _head(client)
     df = _layer(path)
     assert df.at[2, "_filled_from"] == "0" and df.at[4, "_filled_from"] == "0"
+
+
+def test_person_save_of_filled_row_clears_the_flag_in_the_same_write(tmp_path, monkeypatch):
+    """No write ever holds the person's value still marked as filled (crash window)."""
+    import api.main as main
+    from eltool import store
+    client, path = _setup(tmp_path, monkeypatch, study_condition="C3")
+    _head(client)
+    writes = []
+    real = store.save_output
+
+    def spy(out_path, df):
+        if "_filled_from" in df.columns:
+            writes.append((df.at[2, "UMLS"], df.at[2, "_filled_from"]))
+        real(out_path, df)
+
+    monkeypatch.setattr(store, "save_output", spy)
+    monkeypatch.setattr(main, "save_output", spy)
+    _post(client, 2, {"annotations": {"UMLS": "C7"}, "user_interacted": True})
+    assert ("C7", "") in writes
+    assert ("C7", "0") not in writes
+    assert writes.count(("C7", "")) == 1          # the clear and the value: one write
+    df = _layer(path)
+    assert df.at[2, "UMLS"] == "C7" and df.at[2, "_filled_from"] == ""
