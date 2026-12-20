@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertCircle, Ban, CheckCircle2, ChevronRight, Loader2, X } from 'lucide-react'
 import * as api from '@/api/client'
 import { CountdownTimer } from '@/components/CountdownTimer'
+import { Stopwatch } from '@/lib/stopwatch'
 import { preselect } from '@/lib/preselect'
 import { hasSavedValue } from '@/lib/nextMention'
 import { aiStatusForSave, buildProvenance, parseIds } from '@/lib/provenance'
@@ -163,6 +164,33 @@ export function MentionScreen({
   interactedRef.current = userInteracted
   const pausedRef = useRef(paused)
   pausedRef.current = paused
+  // The selection was changed on this mention. Unlike `userInteracted` (also set by stopping
+  // the countdown, and on a mention that opens with a saved value) it is what a save reports
+  // as user_interacted, so Save & next on an untouched pick reads as accepting it.
+  const touchedRef = useRef(false)
+  // How long the search took, once its list (or its error) arrived. The latest answer
+  // counts: a retry after a failure replaces it, as on the old screen.
+  const searchRef = useRef<{ ms: number; failed: boolean } | null>(null)
+  useEffect(() => {
+    if (!(candQ.isSuccess || candQ.isError)) return
+    searchRef.current = {
+      ms: performance.now() - rowStartRef.current,
+      failed: candQ.isError || !!candQ.data?.error,
+    }
+  }, [candQ.dataUpdatedAt, candQ.errorUpdatedAt])
+  const awayRef = useRef(new Stopwatch())      // page hidden or out of focus
+  useEffect(() => {
+    const check = () => awayRef.current.set(document.hidden || !document.hasFocus())
+    check()
+    window.addEventListener('focus', check)
+    window.addEventListener('blur', check)
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      window.removeEventListener('focus', check)
+      window.removeEventListener('blur', check)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [])
   const busyRef = useRef(false)
 
   // Pre-select once, when the row and its candidates are both in. A saved row shows its value.
@@ -218,7 +246,10 @@ export function MentionScreen({
     && !!opened.preselectedId && opened.preselectedId === ai.final_pick
 
   // ── actions ────────────────────────────────────────────────────────────
-  const touch = () => { setUserInteracted(true); setTimerActive(false); setWarning('') }
+  const touch = () => {
+    touchedRef.current = true
+    setUserInteracted(true); setTimerActive(false); setWarning('')
+  }
   // Toggle an id in/out of the (possibly multi-valued) selection; NIL replaces everything.
   const select = (id: string) => {
     setSelection(prev => {
@@ -231,18 +262,21 @@ export function MentionScreen({
   const replaceWith = (id: string) => { setSelection(id); touch() }
 
   // Pilot-study signals for one save; `top1_id` is the dense rank-1 candidate (as on the old screen).
-  const provenance = (sel: string, interacted: boolean): api.RowProvenance => buildProvenance({
+  const provenance = (sel: string, trigger: 'next' | 'countdown'): api.RowProvenance => buildProvenance({
     selection: sel,
-    interacted,
+    interacted: touchedRef.current,
     dense: candQ.data?.dense ?? [],
     elapsedMs: performance.now() - rowStartRef.current,
     manualEntry: manualEntryRef.current,
     panels: [...panelsRef.current],
     preselectedId: opened?.preselectedId ?? '',
     aiStatusShown: aiStatusForSave(opened?.status, aiShownRef.current),
+    trigger,
+    search: searchRef.current ?? undefined,
+    awayMs: awayRef.current.read(),
   })
 
-  const save = async (interacted: boolean) => {
+  const save = async (trigger: 'next' | 'countdown') => {
     if (busyRef.current || !row) return
     const sel = selectionRef.current
     if (!sel) { setWarning(`Select an option for: ${kb.name}`); return }
@@ -250,7 +284,7 @@ export function MentionScreen({
     setBusy(true)
     setTimerActive(false)   // a pending countdown must not save this row again
     try {
-      await api.saveRow(sessionName, idx, { [kb.name]: sel }, null, provenance(sel, interacted),
+      await api.saveRow(sessionName, idx, { [kb.name]: sel }, null, provenance(sel, trigger),
         { fill_same_word: cfg.same_word_fill !== 'off' })
     } catch (e) {
       // Not saved: the person may try again.
@@ -271,7 +305,7 @@ export function MentionScreen({
     if (!timerActive || userInteracted || paused) return
     const secs = cfg.auto_select_secs ?? DEFAULT_AUTO_SELECT_SECS
     if (secs === 0) return
-    const t = setTimeout(() => { void saveRef.current(false) }, secs * 1000)
+    const t = setTimeout(() => { void saveRef.current('countdown') }, secs * 1000)
     return () => clearTimeout(t)
   }, [timerActive, userInteracted, paused])
 
@@ -280,7 +314,7 @@ export function MentionScreen({
     const handler = (e: KeyboardEvent) => {
       if (['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) return
       if (pausedRef.current) return
-      if (e.key === 'ArrowRight' || e.key === 'n') void saveRef.current(interactedRef.current)
+      if (e.key === 'ArrowRight' || e.key === 'n') void saveRef.current('next')
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
@@ -440,7 +474,7 @@ export function MentionScreen({
               Tip: <kbd className="bg-gray-100 rounded px-1">→</kbd> Save &amp; next
             </div>
           )}
-          <button className="btn-primary max-md:justify-center" onClick={() => void save(userInteracted)}
+          <button className="btn-primary max-md:justify-center" onClick={() => void save('next')}
                   disabled={busy || !row}>
             {busy && <Loader2 className="w-4 h-4 animate-spin" />} Save &amp; next <ChevronRight className="w-4 h-4" />
           </button>

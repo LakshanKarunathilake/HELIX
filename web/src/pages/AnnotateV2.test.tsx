@@ -224,6 +224,62 @@ describe('AnnotateV2', () => {
     )
   })
 
+  // ── study capture: what saved the row and what was on screen ──────────────
+  it('Save & next on the untouched pick reports next, the list shown, the search wait and time away', async () => {
+    fx.suggestion[0] = sug('C1')
+    setup()
+    renderPage()
+    await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+    fireEvent.click(saveButton())
+    await waitFor(() => expect(api.saveRow).toHaveBeenCalled())
+    const prov = vi.mocked(api.saveRow).mock.calls[0][4]!
+    expect(prov).toMatchObject({
+      trigger: 'next', user_interacted: false, search_failed: false,
+      candidates: [{ id: 'C1', score: 0.9 }, { id: 'C2', score: 0.95 }, { id: 'C3', score: 0.5 }],
+    })
+    expect(prov.search_ms).toEqual(expect.any(Number))
+    expect(prov.away_ms).toEqual(expect.any(Number))
+  })
+
+  it('a changed pick is saved as touched', async () => {
+    fx.suggestion[0] = sug('C1')
+    setup()
+    renderPage()
+    await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+    fireEvent.click(within(card('C1') as HTMLElement).getByText('C1'))   // off
+    fireEvent.click(within(card('C2') as HTMLElement).getByText('C2'))   // on
+    fireEvent.click(saveButton())
+    await waitFor(() => expect(api.saveRow).toHaveBeenCalled())
+    expect(vi.mocked(api.saveRow).mock.calls[0][4]).toMatchObject({ trigger: 'next', user_interacted: true })
+  })
+
+  it('a retried search replaces the failure it recorded', async () => {
+    fx.suggestion[0] = sug('C1')
+    setup()
+    vi.mocked(api.getCandidates).mockRejectedValueOnce(new Error('search down'))
+    renderPage()
+    fireEvent.click(await screen.findByText('retry'))
+    await waitFor(() => expect(card('C2')).not.toBeNull())
+    fireEvent.click(saveButton())
+    await waitFor(() => expect(api.saveRow).toHaveBeenCalled())
+    expect(vi.mocked(api.saveRow).mock.calls[0][4]).toMatchObject({
+      search_failed: false, candidates: [{ id: 'C1', score: 0.9 }, { id: 'C2', score: 0.95 }, { id: 'C3', score: 0.5 }],
+    })
+  })
+
+  it('the countdown saves the untouched pick as countdown', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fx.suggestion[0] = sug('C1')
+    setup({ auto_select_secs: 2 })
+    renderPage()
+    await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    await waitFor(() => expect(api.saveRow).toHaveBeenCalled())
+    expect(vi.mocked(api.saveRow).mock.calls[0][4]).toMatchObject({
+      trigger: 'countdown', user_interacted: false,
+    })
+  })
+
   it('C1 has nothing pre-selected and no countdown', async () => {
     setup({ study_condition: 'C1', enable_auto_select: false })
     renderPage()

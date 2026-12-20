@@ -424,7 +424,7 @@ Decision notes are kept in `helix.db`; this file does not include them.
   Auto-annotate is a possible follow-up.
 * Countdown auto-accept saves (the Annotate page timer running out with no interaction) are
   logged as `human` decisions (study sessions also record the method, `auto_accept` for an
-  accepted candidate), and they DO count towards agreement and review, including bulk-confirm
+  accepted candidate; all recorded columns are in `docs/study-data-columns.md`), and they DO count towards agreement and review, including bulk-confirm
   eligibility.
 * In the final export, a KB column, `_basis`, `_decided_by`, `_needs_review` or
   `_review_reason` with the same name as an input column overwrites that input column.

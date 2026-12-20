@@ -5,6 +5,10 @@ import type { AiInfo, Candidate, PanelName } from '@/types'
 export const parseIds = (v?: string): string[] =>
   v && v !== 'NIL' ? v.split('|').map(s => s.trim()).filter(Boolean) : []
 
+/** The list on screen as the server stores it (it keeps at most 200), as `api.shownList`. */
+const shownList = (list: Candidate[]) =>
+  list.slice(0, 200).map(c => ({ id: c.id, score: c.score ?? null }))
+
 export interface ProvenanceInput {
   /** The value being saved (pipe-joined ids, or NIL). */
   selection: string
@@ -20,6 +24,14 @@ export interface ProvenanceInput {
   /** The AI note's state when the mention opened, or `ready_late` (see `aiStatusForSave`);
    *  left out when no note was shown. */
   aiStatusShown?: AiStatusShown
+  /** What saved the row (study sessions record it as `_trigger`). */
+  trigger?: 'next' | 'countdown' | 'document_check'
+  /** The search's answer for this mention, once it came: ms since the mention opened (left
+   *  out when not measured) and whether it failed. With it the list on screen (`dense`) is
+   *  reported, [] when nothing came; without it, no list is reported. */
+  search?: { ms?: number; failed: boolean }
+  /** Time the page was hidden or out of focus while the mention was open. */
+  awayMs?: number
 }
 
 /**
@@ -49,5 +61,12 @@ export function buildProvenance(p: ProvenanceInput): RowProvenance {
     panels: p.panels,
     preselected_id: p.preselectedId,
     ...(p.aiStatusShown ? { ai_status_shown: p.aiStatusShown } : {}),
+    ...(p.trigger ? { trigger: p.trigger } : {}),
+    ...(p.search ? {
+      candidates: shownList(p.dense),
+      ...(p.search.ms !== undefined ? { search_ms: Math.round(p.search.ms) } : {}),
+      search_failed: p.search.failed,
+    } : {}),
+    ...(p.awayMs !== undefined ? { away_ms: Math.round(p.awayMs) } : {}),
   }
 }

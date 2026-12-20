@@ -17,6 +17,7 @@ import { FeedbackPrompt } from '@/components/FeedbackPrompt'
 import { ReflectionModal } from '@/components/ReflectionModal'
 import { Network } from 'lucide-react'
 import { describeSemantics, hasSemanticGroup } from '@/lib/semantic'
+import { Stopwatch } from '@/lib/stopwatch'
 import type { Candidate, GraphData, LLMRerank, PanelName, ReviewInfo, RowFeedback, SessionConfig } from '@/types'
 
 const DEFAULT_AUTO_SELECT_SECS = 5
@@ -165,12 +166,36 @@ export function Annotate() {
   // Both are reported raw; the server classifies and stamps the condition.
   const rowStartRef = useRef<number>(performance.now())
   const manualEntryRef = useRef(false)
+  // The selection was changed on this visit. Unlike `userInteracted` (which also stops
+  // the countdown) it stays false on a row that merely opened with a saved value.
+  const touchedRef = useRef(false)
+  // How long the first KB's search took; null until its list arrives.
+  const searchRef = useRef<{ ms: number; failed: boolean } | null>(null)
+  const awayRef = useRef(new Stopwatch())      // page hidden or out of focus
+  const docViewRef = useRef(new Stopwatch())   // document view open
+  const docChangedRef = useRef(false)          // the document view saved something
+  const [searchTry, setSearchTry] = useState(0)   // "retry" after a failed search
+  // Countdown on hold: the annotator is busy elsewhere on the page.
+  const [timerHeld, setTimerHeld] = useState(false)
   // Feedback sessions: which panels were opened on this row (frozen on first
   // save server-side). The graph panel persists across rows, so it counts as
   // opened on any row that starts with it already expanded.
   const panelsRef = useRef<Set<PanelName>>(new Set())
   const graphOpenRef = useRef(false)
   const markPanel = useCallback((p: PanelName) => { panelsRef.current.add(p) }, [])
+
+  useEffect(() => {
+    const check = () => awayRef.current.set(document.hidden || !document.hasFocus())
+    check()
+    window.addEventListener('focus', check)
+    window.addEventListener('blur', check)
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      window.removeEventListener('focus', check)
+      window.removeEventListener('blur', check)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [])
 
   // Reset when row changes
   useEffect(() => {
@@ -181,12 +206,17 @@ export function Annotate() {
     setCandidates({})
     setKbErrors({})
     setTimerActive(false)
+    setTimerHeld(false)
     setUserInteracted(false)
     setManualIds({})
     setManualLookup({})
     setWarning('')
     rowStartRef.current = performance.now()   // pilot study: time on this row
     manualEntryRef.current = false
+    touchedRef.current = false
+    searchRef.current = null
+    awayRef.current.restart()
+    docViewRef.current.restart()
     panelsRef.current = new Set(graphOpenRef.current ? ['graph'] : [])
   }, [rowIdx])
 
@@ -207,9 +237,14 @@ export function Annotate() {
   // Clear candidates and errors when the row changes, then fetch fresh results
   useEffect(() => {
     if (!rowData || !cfg) return
+    let current = true      // a slow answer for an earlier row must not land on this one
     setCandidates({})
     setGraphs({})
     setKbErrors({})
+    const searched = (kb: { name: string }, failed: boolean) => {
+      if (kb.name !== cfg.kbs[0]?.name) return
+      searchRef.current = { ms: Math.round(performance.now() - rowStartRef.current), failed }
+    }
     cfg.kbs.forEach(kb => {
       setLoadingKBs(prev => ({ ...prev, [kb.name]: true }))
       api.getCandidates(
@@ -219,6 +254,8 @@ export function Annotate() {
         rowData.context_text ?? null,
       )
         .then(result => {
+          if (!current) return
+          searched(kb, !!result.error)
           setCandidates(prev => ({ ...prev, [kb.name]: result }))
           setLoadingKBs(prev => ({ ...prev, [kb.name]: false }))
           // The server refused to contact this KB (hosted URL guard).
@@ -228,17 +265,20 @@ export function Annotate() {
             const ids = [...new Set([...result.dense, ...result.lexical].map(c => c.id))]
             if (ids.length) {
               api.getCandidateGraph(sessionName!, ids)
-                .then(g => setGraphs(prev => ({ ...prev, [kb.name]: g })))
+                .then(g => { if (current) setGraphs(prev => ({ ...prev, [kb.name]: g })) })
                 .catch(() => {})
             }
           }
         })
         .catch(err => {
+          if (!current) return
+          searched(kb, true)
           setKbErrors(prev => ({ ...prev, [kb.name]: err.message }))
           setLoadingKBs(prev => ({ ...prev, [kb.name]: false }))
         })
     })
-  }, [rowData?.idx, cfg])
+    return () => { current = false }
+  }, [rowData?.idx, cfg, searchTry])
 
   // Pick best candidate: sort by score, then within tie-threshold prefer entity_type match
   const pickBest = useCallback((
@@ -304,9 +344,11 @@ export function Annotate() {
     sels: Record<string, string>,
     cands: Record<string, KBCandidates>,
     interacted: boolean,
+    trigger: NonNullable<api.RowProvenance['trigger']>,
   ): api.RowProvenance => {
     const kb = cfg?.kbs[0]?.name
     const dense = kb ? (cands[kb]?.dense ?? []) : []
+    const arrived = !!kb && (!!cands[kb] || !!searchRef.current)
     const chosen = parseIds(kb ? sels[kb] : '')[0] ?? ''
     const rank = dense.findIndex(c => c.id === chosen)
     // What the LLM banner showed (C4). Omitted on a cache miss / error.
@@ -321,6 +363,12 @@ export function Annotate() {
       top1_id: dense[0]?.id ?? '',
       user_interacted: interacted,
       manual_entry: manualEntryRef.current,
+      trigger,
+      candidates: arrived ? api.shownList(dense) : undefined,
+      search_ms: searchRef.current?.ms,
+      search_failed: searchRef.current?.failed,
+      away_ms: awayRef.current.read(),
+      document_view_ms: docViewRef.current.read(),
       panels: [...panelsRef.current],
     }
   }, [cfg])
@@ -366,8 +414,9 @@ export function Annotate() {
   // save the auto-selected annotations and move to the next row.
   // A single setTimeout keyed on `timerActive` — no double-fire, no stale closure.
   useEffect(() => {
-    // Paused while Document review is open: it must not save or leave the row mid-correction.
-    if (!timerActive || userInteracted || showDocReview || !cfg || !sessionName) return
+    // Paused while Document review is open (and held for the row once it was opened, or
+    // while an id is typed): it must not save or leave the row mid-correction.
+    if (!timerActive || timerHeld || userInteracted || showDocReview || !cfg || !sessionName) return
     const secs = cfg.auto_select_secs ?? DEFAULT_AUTO_SELECT_SECS
     if (secs === 0) return
     const t = setTimeout(async () => {
@@ -377,14 +426,14 @@ export function Annotate() {
       setTimerActive(false)
       try {
         await api.saveRow(sessionName, idx, sels, computeLlmUsed(sels, candidatesRef.current, cfg),
-          provenanceFor(sels, candidatesRef.current, false))   // countdown expired untouched
+          provenanceFor(sels, candidatesRef.current, false, 'countdown'))
         qc.invalidateQueries({ queryKey: ['progress', sessionName] })
         qc.invalidateQueries({ queryKey: ['row', sessionName, idx] })
         afterSave(idx, idx < totalRef.current - 1 ? idx + 1 : 'finish')
       } catch (_) { /* silent */ }
     }, secs * 1000)
     return () => clearTimeout(t)
-  }, [timerActive, userInteracted, showDocReview])
+  }, [timerActive, timerHeld, userInteracted, showDocReview])
 
   // ── actions ────────────────────────────────────────────────────────────
   const kbNames = cfg?.kbs.map(k => k.name) ?? []
@@ -404,6 +453,7 @@ export function Annotate() {
       else delete n[kb]
       return n
     })
+    touchedRef.current = true
     setUserInteracted(true)
     setTimerActive(false)
     setWarning('')
@@ -446,17 +496,39 @@ export function Annotate() {
   const clearSel = (kb: string) => {
     if (aiLocked) return
     setSelections(prev => { const n = { ...prev }; delete n[kb]; return n })
+    touchedRef.current = true
     setUserInteracted(true)
     setTimerActive(false)
   }
 
-  const saveRow = async () => {
+  const saveRow = async (trigger: 'next' | 'prev') => {
     if (!sessionName) return
     // In the review queue every save is an explicit Next press, never a countdown.
     await api.saveRow(sessionName, rowIdx, selections, computeLlmUsed(selections, candidates, cfg),
-      provenanceFor(selections, candidates, userInteracted || reviewSession))
+      provenanceFor(selections, candidates, touchedRef.current || reviewSession, trigger))
     qc.invalidateQueries({ queryKey: ['progress', sessionName] })
     qc.invalidateQueries({ queryKey: ['row', sessionName, rowIdx] })
+  }
+
+  // Back from the document view: if it changed this row, show and keep the new value.
+  // Otherwise the next save would write the old one over it.
+  const closeDocReview = async () => {
+    docViewRef.current.set(false)
+    setShowDocReview(false)
+    if (!docChangedRef.current || !sessionName) return
+    docChangedRef.current = false
+    const idx = rowIdx
+    let row: Awaited<ReturnType<typeof api.getRow>>
+    try { row = await api.getRow(sessionName, idx) } catch {
+      setWarning('Could not reload this row after the document view. Reload the page before you go on.')
+      return
+    }
+    const changed = kbNames.some(kb => (row.annotations[kb] ?? '') !== (savedAnnotations[kb] ?? ''))
+    if (!changed || rowIdxRef.current !== idx) return
+    touchedRef.current = false
+    setSavedAnnotations(row.annotations)
+    setSelections(Object.fromEntries(Object.entries(row.annotations).filter(([, v]) => v)))
+    setUserInteracted(Object.values(row.annotations).some(v => v))
   }
 
   const goNext = async () => {
@@ -472,20 +544,21 @@ export function Annotate() {
       return
     }
     setTimerActive(false)   // a pending countdown must not save this row again
-    await saveRow()
+    await saveRow('next')
     afterSave(rowIdx, nextTarget(rowIdx))
   }
 
   const goPrev = async () => {
     const target = prevTarget(rowIdx)
     if (target === null) return
-    // Review queue: an untouched row only holds the AI's pre-selection — going
-    // back must not record it as the human's confirmation.
-    const untouched = reviewSession && !userInteracted
-      && !Object.values(savedAnnotations).some(v => v)
+    // An untouched row only holds a suggestion (the AI's in the review queue, the
+    // search's or Auto-match's in a study): going back must not record it as decided.
+    const untouched = reviewSession
+      ? !userInteracted && !Object.values(savedAnnotations).some(v => v)
+      : !!cfg?.study_condition && !touchedRef.current
     if (!allFilled || untouched || aiLocked) { setRowIdx(target); return }
     setTimerActive(false)
-    await saveRow()
+    await saveRow('prev')
     afterSave(rowIdx, target)
   }
 
@@ -497,13 +570,13 @@ export function Annotate() {
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) return
-      if (pendingFeedback || showReflection) return   // modal owns the keyboard
+      if (pendingFeedback || showReflection || showDocReview) return   // modal owns the keyboard
       if (e.key === 'ArrowRight' || e.key === 'n') goNext()
       if (e.key === 'ArrowLeft'  || e.key === 'p') goPrev()
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [allFilled, rowIdx, selections, userInteracted, savedAnnotations, pendingFeedback, showReflection])
+  }, [allFilled, rowIdx, selections, userInteracted, savedAnnotations, pendingFeedback, showReflection, showDocReview])
 
   // ── render guards ──────────────────────────────────────────────────────
   if (!cfgLoading && !cfg) return <Err msg="Session not found" />
@@ -603,7 +676,12 @@ export function Annotate() {
               {cfg?.enable_graph && cfg?.doc_id_col && rowData?.doc_progress && (
                 <button
                   className="btn-secondary text-xs py-1"
-                  onClick={() => { markPanel('document_review'); setShowDocReview(true) }}
+                  onClick={() => {
+                    markPanel('document_review')
+                    setTimerHeld(true)      // the countdown must not save rows behind the view
+                    docViewRef.current.set(true)
+                    setShowDocReview(true)
+                  }}
                   title="Review & rearrange this document's selections on the graph"
                 >
                   <Network className="w-3.5 h-3.5" /> Review document
@@ -854,7 +932,7 @@ export function Annotate() {
             <CountdownTimer
               key={rowIdx}
               seconds={cfg.auto_select_secs ?? DEFAULT_AUTO_SELECT_SECS}
-              active={timerActive && !userInteracted && !showDocReview}
+              active={timerActive && !timerHeld && !userInteracted && !showDocReview}
               onDismiss={() => { setTimerActive(false); setUserInteracted(true) }}
             />
             )}
@@ -944,16 +1022,14 @@ export function Annotate() {
                     <span>Query failed: {kbErrors[kb.name]}</span>
                     <button
                       className="ml-auto text-xs underline"
-                      onClick={() => {
-                        setKbErrors(prev => { const n = { ...prev }; delete n[kb.name]; return n })
-                        setCandidates(prev => { const n = { ...prev }; delete n[kb.name]; return n })
-                      }}
+                      onClick={() => setSearchTry(n => n + 1)}
                     >
                       retry
                     </button>
                   </div>
                 )}
-                {!loadingKBs[kb.name] && !kbErrors[kb.name] && candidates[kb.name] && (() => {
+                {!loadingKBs[kb.name] && candidates[kb.name] && (!kbErrors[kb.name]
+                  || candidates[kb.name].dense.length + candidates[kb.name].lexical.length > 0) && (() => {
                   const result = candidates[kb.name]
                   const denseCands = result?.dense ?? []
                   const lexicalCands = result?.lexical ?? []
@@ -999,6 +1075,7 @@ export function Annotate() {
                       placeholder="Or enter a KB id manually…"
                       value={manualIds[kb.name] ?? ''}
                       onChange={e => {
+                        setTimerHeld(true)   // not while someone is typing
                         setManualIds(prev => ({ ...prev, [kb.name]: e.target.value }))
                         setManualLookup(prev => ({ ...prev, [kb.name]: undefined }))
                       }}
@@ -1161,12 +1238,19 @@ export function Annotate() {
             sessionName={sessionName!}
             rowIdx={rowIdx}
             kb={activeKb}
-            onClose={() => setShowDocReview(false)}
+            onClose={closeDocReview}
             onChanged={changes => {
+              docChangedRef.current = true
+              // Any row of the document may have changed. A cached copy would open the row
+              // as still empty, and its countdown would save over the new value.
+              qc.removeQueries({ queryKey: ['row', sessionName], type: 'inactive' })
               // A correction to the row on screen replaces its local selection,
               // otherwise Next would save the old id back over it.
               const id = changes[rowIdx]
               if (id !== undefined) {
+                // The value now comes from the document view, not from a change on this
+                // screen: Next on it is not a change (as when closing reloads the row).
+                touchedRef.current = false
                 const apply = (prev: Record<string, string>) => {
                   const next = { ...prev }
                   if (id) next[activeKb.name] = id
