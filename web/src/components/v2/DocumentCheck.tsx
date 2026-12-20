@@ -6,9 +6,9 @@ import * as api from '@/api/client'
 import { GraphPanel } from '@/components/GraphPanel'
 import { flaggedRows, groupMentions } from '@/lib/checkFlags'
 import { nextToVisit } from '@/lib/nextMention'
-import { buildProvenance, parseIds } from '@/lib/provenance'
+import { aiStatusForSave, buildProvenance, parseIds } from '@/lib/provenance'
 import type {
-  AiInfo, CheckMention, DocumentCheck as CheckData, GraphData, PanelName, SessionConfig,
+  AiInfo, CheckEvent, CheckMention, DocumentCheck as CheckData, GraphData, PanelName, SessionConfig,
 } from '@/types'
 import { AiNote } from './AiNote'
 import { CandidateList } from './CandidateList'
@@ -34,6 +34,13 @@ function distinctPicks(mentions: CheckMention[], kb: string): string[] {
 /** Picks the graph of the picks alone marks as linked to no other pick. */
 const isolatedIn = (g: GraphData | null): Set<string> =>
   new Set(g && g.enabled && !g.error ? g.nodes.filter(n => n.isolated).map(n => n.id) : [])
+
+/** What `api.getCandidates` resolves to (the cached candidate lists). */
+type CandidateLists = Awaited<ReturnType<typeof api.getCandidates>>
+
+/** One check event as posted (the document's `idx` is added when sending). */
+interface CheckPost { event: CheckEvent; row?: number; flagged?: number[] }
+const samePost = (a: CheckPost, b: CheckPost) => a.event === b.event && a.row === b.row
 
 /** What the screen showed when a mention was opened here; a save's provenance is built from it. */
 interface Opened {
@@ -76,6 +83,8 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
   const kb = cfg.kbs[0]
   const graphOn = !!cfg.enable_graph
   const showAi = cfg.study_condition !== 'C1'
+  // A row with a stored AI answer is flagged only while the session uses the AI notes.
+  const aiNotes = showAi && !!cfg.near_tie_llm
 
   // ── the document, the graph of its picks, and the rows checked ──────────
   const [dc, setDc] = useState<CheckData | null>(null)
@@ -85,7 +94,43 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
   const started = useRef(false)
   // Set once `open` is sent; every other check event is sent only after it.
   const openSent = useRef(false)
+  // The first `open` post, settled either way; `openOk` once an `open` is recorded.
   const openPosted = useRef<Promise<unknown>>(Promise.resolve())
+  const openOk = useRef(false)
+  // Events whose post failed, kept to be sent again ("Try again", and before `finish`).
+  const lost = useRef<CheckPost[]>([])
+  const [lostCount, setLostCount] = useState(0)
+  const [retrying, setRetrying] = useState(false)
+
+  const keepLost = (p: CheckPost) => {
+    if (!lost.current.some(q => samePost(q, p))) lost.current = [...lost.current, p]
+    setLostCount(lost.current.length)
+  }
+  const dropLost = (p: CheckPost) => {
+    lost.current = lost.current.filter(q => !samePost(q, p))
+    setLostCount(lost.current.length)
+  }
+  // Posts one event. A failure is never silent: the event is kept, and the footer
+  // says "Could not record the check." with Try again. Nothing else waits on it.
+  const send = async (p: CheckPost): Promise<boolean> => {
+    try {
+      await api.postCheckEvent(sessionName, { idx, ...p })
+    } catch {
+      keepLost(p)
+      return false
+    }
+    if (p.event === 'open') openOk.current = true
+    dropLost(p)
+    return true
+  }
+  // Sends again every kept event except `finish`, `open` first; true when all went through.
+  const resendLost = async (): Promise<boolean> => {
+    const todo = lost.current.filter(p => p.event !== 'finish')
+    const ordered = [...todo.filter(p => p.event === 'open'), ...todo.filter(p => p.event !== 'open')]
+    let ok = true
+    for (const p of ordered) ok = (await send(p)) && ok
+    return ok
+  }
 
   const load = async () => {
     const d = await api.getDocumentCheck(sessionName, idx)
@@ -108,8 +153,8 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
   const openIfDone = (d: CheckData, g: GraphData | null) => {
     if (openSent.current || !documentDone(d)) return
     openSent.current = true
-    const flagged = graphOn ? [...flaggedRows(d.mentions, isolatedIn(g), kb.name)].sort((a, b) => a - b) : []
-    openPosted.current = api.postCheckEvent(sessionName, { idx, event: 'open', flagged }).catch(() => {})
+    const flagged = graphOn ? [...flaggedRows(d.mentions, isolatedIn(g), kb.name, aiNotes)].sort((a, b) => a - b) : []
+    openPosted.current = send({ event: 'open', flagged })
   }
 
   // On open: the document, then (C3) its graph, then `open` if the document is done.
@@ -133,8 +178,8 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
   const isolated = useMemo(() => isolatedIn(pickGraph), [pickGraph])
   // Flags follow the picks: a change here can isolate another pick.
   const flagged = useMemo(
-    () => (graphOn && dc ? flaggedRows(dc.mentions, isolated, kb.name) : new Set<number>()),
-    [graphOn, dc, isolated, kb.name],
+    () => (graphOn && dc ? flaggedRows(dc.mentions, isolated, kb.name, aiNotes) : new Set<number>()),
+    [graphOn, dc, isolated, kb.name, aiNotes],
   )
   const groups = useMemo(
     () => groupMentions(mentions, flagged, checked, graphOn),
@@ -151,7 +196,6 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
   // Saved, but the reload after it failed: no save until "Try again" reloads.
   const [refreshFailed, setRefreshFailed] = useState(false)
   const [note, setNote] = useState('')
-  const [finishError, setFinishError] = useState('')
   const manualEntryRef = useRef(false)
   const panelsRef = useRef<Set<PanelName>>(new Set())
   const openedSent = useRef(new Set<number>())
@@ -173,8 +217,8 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
     manualEntryRef.current = false
     panelsRef.current = new Set()
     if (openSent.current && !openedSent.current.has(m.idx)) {
-      openedSent.current.add(m.idx)
-      api.postCheckEvent(sessionName, { idx, event: 'opened', row: m.idx }).catch(() => {})
+      openedSent.current.add(m.idx)   // a failed post is kept and sent again, not re-posted here
+      void send({ event: 'opened', row: m.idx })
     }
   }
   // Phone: the opened mention sits below the list, so bring it into view.
@@ -345,7 +389,8 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
         manualEntry: manualEntryRef.current,
         panels: [...panelsRef.current],
         preselectedId: o.shownPick,
-        aiStatusShown: o.aiStatus,
+        // ready_late: not ready when shown first, but the answer is on the panel now
+        aiStatusShown: aiStatusForSave(o.aiStatus, showAi && ai?.status === 'ready'),
       }), { fill_same_word: cfg.same_word_fill !== 'off', ...(o.split ? { split: true } : {}) })
     } catch (e) {
       setNote(message(e) || 'Could not save this mention')
@@ -355,7 +400,7 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
     setOpened(cur => (cur && cur.idx === o.idx ? { ...cur, split: false } : cur))
     if (openSent.current && hadPick) {
       setChecked(prev => new Set(prev).add(o.idx))
-      await api.postCheckEvent(sessionName, { idx, event: 'changed', row: o.idx }).catch(() => {})
+      await send({ event: 'changed', row: o.idx })   // a failure is kept for Try again
     }
     for (const key of [['row', sessionName], ['document-check', sessionName], ['progress', sessionName],
       ['v2-check-row', sessionName, o.idx]]) {
@@ -364,17 +409,14 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
     await refresh()
   }
 
+  // Marked checked here at once; a failed post is kept for Try again (and sent before finish).
   const looksRight = async () => {
     if (!opened || busy || !openSent.current) return
     const r = opened.idx
     setBusy('looks')
     setNote('')
-    try {
-      await api.postCheckEvent(sessionName, { idx, event: 'looks_right', row: r })
-      setChecked(prev => new Set(prev).add(r))
-    } catch (e) {
-      setNote(message(e))
-    }
+    await send({ event: 'looks_right', row: r })
+    setChecked(prev => new Set(prev).add(r))
     setBusy('')
   }
 
@@ -389,15 +431,16 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
     }
   }
 
+  // Every event that failed is sent again first, `open` (with its flags) before all; `finish`
+  // is posted only once `open` is recorded. Any failure stops here with the Try again message.
   const finish = async () => {
     if (busy || refreshFailed || !openSent.current) return
     setBusy('finish')
-    setFinishError('')
-    try {
-      await openPosted.current
-      await api.postCheckEvent(sessionName, { idx, event: 'finish' })
-    } catch (e) {
-      setFinishError(message(e))
+    await openPosted.current
+    dropLost({ event: 'finish' })
+    const ok = (await resendLost()) && openOk.current && (await send({ event: 'finish' }))
+    if (!ok) {
+      keepLost({ event: 'finish' })   // not finished: Try again finishes
       setBusy('')
       return
     }
@@ -406,6 +449,19 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
     } finally {
       setBusy('')
     }
+  }
+
+  // Try again: a lost `finish` finishes (sending everything kept first); otherwise the
+  // kept events are sent again while the person goes on.
+  const retryLost = async () => {
+    if (retrying) return
+    if (lost.current.some(p => p.event === 'finish')) {
+      void finish()
+      return
+    }
+    setRetrying(true)
+    await resendLost()
+    setRetrying(false)
   }
 
   // ── render ─────────────────────────────────────────────────────────────
@@ -427,11 +483,19 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
     )
   }
 
+  // Names from the candidate lists already fetched in this tab (the mention screen's and the
+  // check's, one query key), so the plain check (no graph) names a pick where it can; else the id.
+  const listNames = new Map<string, string>()
+  for (const [, data] of qc.getQueriesData<CandidateLists>({ queryKey: ['v2-candidates', sessionName] })) {
+    for (const c of [...(data?.dense ?? []), ...(data?.lexical ?? [])]) {
+      if (c.label && !listNames.has(c.id)) listNames.set(c.id, c.label)
+    }
+  }
   const pickText = (m: CheckMention) => {
     const v = m.selected?.[kb.name] ?? ''
     if (!v) return '—'
     if (v === 'NIL') return 'NIL'
-    return parseIds(v).map(id => pickNames.get(id) ?? id).join(', ')
+    return parseIds(v).map(id => pickNames.get(id) ?? listNames.get(id) ?? id).join(', ')
   }
   const mentionRow = (m: CheckMention) => {
     const isActive = m.idx === opened?.idx
@@ -620,6 +684,7 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
                     onSelect={select}
                     onPanelOpen={p => { panelsRef.current.add(p) }}
                     aiPickId={showAi && ai?.status === 'ready' ? ai.pick : null}
+                    aiFinalPick={showAi && ai?.status === 'ready' ? ai.final_pick : null}
                     links={links}
                   />
                 )}
@@ -668,9 +733,14 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
                 Try again
               </button>
             </div>
-          ) : finishError ? (
-            <div className="flex items-center gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-1.5 flex-1 min-w-0 break-words">
-              <AlertCircle className="w-4 h-4 flex-shrink-0" /> <span className="min-w-0">{finishError}</span>
+          ) : lostCount > 0 ? (
+            <div className="flex items-center gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-1.5 flex-1 min-w-0 max-sm:flex-wrap">
+              <AlertCircle className="w-4 h-4 flex-shrink-0" />
+              <span className="min-w-0 break-words">Could not record the check.</span>
+              <button className="btn-secondary text-xs py-1 ml-auto" onClick={() => void retryLost()}
+                      disabled={retrying || !!busy}>
+                Try again
+              </button>
             </div>
           ) : (
             <div className="flex-1 text-xs text-gray-400 max-md:hidden">

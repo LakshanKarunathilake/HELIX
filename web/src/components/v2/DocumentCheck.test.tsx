@@ -1,6 +1,6 @@
 import { StrictMode } from 'react'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { AiInfo, Candidate, CheckRecord, GraphEdge, SessionConfig, Suggestion } from '@/types'
 
@@ -128,8 +128,10 @@ function setup() {
 }
 
 // StrictMode as in main.tsx: effects run twice on mount.
-function renderCheck(over: Record<string, unknown> = {}, onFinish = vi.fn()) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+function renderCheck(
+  over: Record<string, unknown> = {}, onFinish = vi.fn(),
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
   render(
     <StrictMode>
       <QueryClientProvider client={qc}>
@@ -152,11 +154,17 @@ const events = (event: string) =>
   vi.mocked(api.postCheckEvent).mock.calls.filter(c => c[1].event === event)
 const EARLY = 'This document still has mentions to do. The document check comes after the last one.'
 const REFRESH_FAILED = 'Saved. Could not refresh the check.'
+const LOST = 'Could not record the check.'
+const bodies = () => vi.mocked(api.postCheckEvent).mock.calls.map(c => c[1])
+const failNext = () => vi.mocked(api.postCheckEvent).mockRejectedValueOnce(new Error('network down'))
 
 beforeEach(() => {
   vi.resetAllMocks()
   fx = { mentions: threeMentions(), saved: { 0: 'C1', 1: 'C3', 2: 'C1' }, filled: { 2: 0 }, check: null, edges: [] }
   setup()
+})
+afterEach(() => {
+  vi.useRealTimers()
 })
 
 describe('DocumentCheck', () => {
@@ -289,6 +297,16 @@ describe('DocumentCheck', () => {
     expect(events('open')).toHaveLength(1)
   })
 
+  it('a near tie without an AI answer is not flagged', async () => {
+    fx.mentions.push({ idx: 3, label: 'Insulin', span: at('Insulin'), head: 3, near_tie: true, ai: null })
+    fx.saved[3] = 'C4'
+    fx.edges = [{ source: 'C3', target: 'C4', rel: 'RO' }]
+    renderCheck()
+    await waitFor(() => expect(rows('To check')).toEqual([0]))
+    expect(rows('Connected or checked')).toEqual([1, 3])
+    expect(events('open')[0][1]).toEqual({ idx: 0, event: 'open', flagged: [0] })
+  })
+
   it('an opened mention adds its candidates to the graph; isolation stays from the picks alone', async () => {
     fx.edges = [{ source: 'C1', target: 'C2', rel: 'RO' }]
     renderCheck()
@@ -353,6 +371,8 @@ describe('DocumentCheck', () => {
     await waitFor(() => expect(events('open')).toHaveLength(1))
     expect(events('open')[0][1]).toEqual({ idx: 0, event: 'open', flagged: [0] })
     expect(vi.mocked(api.saveRow).mock.calls[0].slice(1, 3)).toEqual([1, { [KB]: 'C3' }])
+    // a v2 save always says what was pre-selected ('' = nothing), unlike the old view
+    expect(vi.mocked(api.saveRow).mock.calls[0][4]).toEqual(expect.objectContaining({ preselected_id: '' }))
     expect(screen.queryByText(EARLY)).toBeNull()
     fireEvent.click(await screen.findByRole('button', { name: 'Finish document' }))
     await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1))
@@ -407,6 +427,18 @@ describe('DocumentCheck', () => {
     expect(screen.getAllByText('links to nothing picked so far')).toHaveLength(2)
   })
 
+  it('C2: the plain check names a pick from the candidate lists already fetched, else shows its id', async () => {
+    fx.saved = { 0: 'C1', 1: 'C7', 2: 'C1' }   // C7 is in no candidate list
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    qc.setQueryData(['v2-candidates', 's', 0], { dense: CANDS, lexical: [], llm: null, error: null })
+    renderCheck(C2, vi.fn(), qc)
+    await waitFor(() => expect(rows('All picks')).toEqual([0, 1]))
+    const pick = (row: number) => document.querySelector(`[data-row="${row}"] [data-pick]`)
+    expect(pick(0)).toHaveTextContent('Metformin')
+    expect(pick(2)).toHaveTextContent('Metformin')
+    expect(pick(1)).toHaveTextContent('C7')
+  })
+
   it('C1 shows no AI note', async () => {
     fx.mentions[1] = { ...fx.mentions[1], near_tie: true, ai: aiReady('C2') }
     renderCheck({ study_condition: 'C1', enable_graph: false })
@@ -415,5 +447,129 @@ describe('DocumentCheck', () => {
     await waitFor(() => expect(card('C3')).toHaveAttribute('data-selected', 'true'))
     expect(screen.queryByText(/AI pick:/)).toBeNull()
     expect(screen.queryByRole('button', { name: 'Use this' })).toBeNull()
+  })
+
+  describe('check events never fail silently', () => {
+    it('a failed open is posted again, with its flags, before finish', async () => {
+      failNext()
+      const onFinish = renderCheck()
+      await waitFor(() => expect(rows('To check')).toEqual([0]))
+      expect(await screen.findByText(LOST)).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Finish document' }))
+      await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1))
+      expect(bodies()).toEqual([
+        { idx: 0, event: 'open', flagged: [0] },
+        { idx: 0, event: 'open', flagged: [0] },
+        { idx: 0, event: 'finish' },
+      ])
+      expect(fx.check).toEqual(expect.objectContaining({ opened_at: 'now', finished_at: 'now', flagged: [0] }))
+      expect(screen.queryByText(LOST)).toBeNull()
+    })
+
+    it('finish is never posted while open is not recorded; Try again sends both', async () => {
+      failNext()
+      const onFinish = renderCheck()
+      expect(await screen.findByText(LOST)).toBeInTheDocument()
+      failNext()   // the re-post of open fails too
+      fireEvent.click(screen.getByRole('button', { name: 'Finish document' }))
+      await waitFor(() => expect(events('open')).toHaveLength(2))
+      expect(screen.getByText(LOST)).toBeInTheDocument()
+      expect(events('finish')).toHaveLength(0)
+      expect(onFinish).not.toHaveBeenCalled()
+      expect(screen.getByRole('button', { name: 'Finish document' })).toBeEnabled()
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+      await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1))
+      expect(bodies().map(b => b.event)).toEqual(['open', 'open', 'open', 'finish'])
+    })
+
+    it('a failed changed post shows the message, does not block, and Try again sends it again', async () => {
+      renderCheck()
+      await waitFor(() => expect(rows('Connected or checked')).toEqual([1]))
+      openRow(1)
+      await waitFor(() => expect(card('C3')).toHaveAttribute('data-selected', 'true'))
+      clickCard('C3')
+      clickCard('C2')
+      failNext()
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      expect(await screen.findByText(LOST)).toBeInTheDocument()
+      expect(events('changed')).toHaveLength(1)
+      // the person can go on: open another mention and change it
+      openRow(0)
+      await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+      clickCard('C1')
+      clickCard('C3')
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => expect(api.saveRow).toHaveBeenCalledTimes(2))
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+      await waitFor(() => expect(screen.queryByText(LOST)).toBeNull())
+      expect(events('changed').map(c => c[1])).toEqual([
+        { idx: 0, event: 'changed', row: 1 },
+        { idx: 0, event: 'changed', row: 0 },
+        { idx: 0, event: 'changed', row: 1 },
+      ])
+      expect(fx.check!.changed).toEqual([0, 1])
+    })
+
+    it('a failed opened post is sent again before finish', async () => {
+      const onFinish = renderCheck()
+      await waitFor(() => expect(rows('To check')).toEqual([0]))
+      await waitFor(() => expect(events('open')).toHaveLength(1))
+      failNext()
+      openRow(1)
+      expect(await screen.findByText(LOST)).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Finish document' }))
+      await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1))
+      expect(bodies()).toEqual([
+        { idx: 0, event: 'open', flagged: [0] },
+        { idx: 0, event: 'opened', row: 1 },
+        { idx: 0, event: 'opened', row: 1 },
+        { idx: 0, event: 'finish' },
+      ])
+      expect(fx.check!.opened).toEqual([1])
+    })
+
+    it('a failed Looks right still marks the row checked here and is sent again with Try again', async () => {
+      renderCheck()
+      await waitFor(() => expect(rows('To check')).toEqual([0]))
+      openRow(0)
+      failNext()
+      fireEvent.click(await screen.findByRole('button', { name: 'Looks right' }))
+      expect(await screen.findByText(LOST)).toBeInTheDocument()
+      expect(rows('To check')).toEqual([])
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+      await waitFor(() => expect(screen.queryByText(LOST)).toBeNull())
+      expect(events('looks_right')).toHaveLength(2)
+      expect(fx.check!.looks_right).toEqual([0])
+    })
+
+    it('a failed finish shows the message; Try again sends finish and moves on', async () => {
+      const onFinish = renderCheck()
+      await waitFor(() => expect(events('open')).toHaveLength(1))
+      failNext()
+      fireEvent.click(screen.getByRole('button', { name: 'Finish document' }))
+      expect(await screen.findByText(LOST)).toBeInTheDocument()
+      expect(onFinish).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+      await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1))
+      expect(bodies().map(b => b.event)).toEqual(['open', 'finish', 'finish'])
+    })
+  })
+
+  it('records ready_late when the answer reaches the opened mention before the save', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fx.mentions[1] = {
+      ...fx.mentions[1], near_tie: true, ai: { status: 'pending', pick: '', final_pick: '', rationale: '' },
+    }
+    renderCheck(C2)
+    await waitFor(() => expect(rows('All picks')).toEqual([0, 1]))
+    openRow(1)
+    await waitFor(() => expect(card('C3')).toHaveAttribute('data-selected', 'true'))
+    expect(screen.getByText('AI is checking…')).toBeInTheDocument()
+    fx.mentions[1].rowAi = aiReady('C2')
+    await act(async () => { await vi.advanceTimersByTimeAsync(3100) })
+    fireEvent.click(await screen.findByRole('button', { name: 'Use this' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(api.saveRow).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(api.saveRow).mock.calls[0][4]).toEqual(expect.objectContaining({ ai_status_shown: 'ready_late' }))
   })
 })

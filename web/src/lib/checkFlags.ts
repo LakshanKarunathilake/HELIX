@@ -1,14 +1,18 @@
 import type { CheckMention } from '@/types'
 
-/** Rows the end-of-document check asks the person to look at. Filled rows are never flagged (their head is). */
+/**
+ * Rows the end-of-document check asks the person to look at (spec 5.6): an isolated and
+ * unsure pick, or a row that carries an AI note (`aiNotes`: near_tie_llm on; the row has a
+ * stored answer). A near tie with no answer is not flagged. Filled rows never are (their head is).
+ */
 export function flaggedRows(
-  mentions: CheckMention[], isolated: Set<string>, kb: string,
+  mentions: CheckMention[], isolated: Set<string>, kb: string, aiNotes: boolean,
 ): Set<number> {
   const out = new Set<number>()
   for (const m of mentions) {
     if (m.filled_from !== null) continue
     const pick = m.selected?.[kb] ?? ''
-    const hasAi = m.ai?.status === 'ready' || m.near_tie
+    const hasAi = aiNotes && m.ai?.status === 'ready'
     if (hasAi || (m.unsure && pick !== '' && isolated.has(pick))) out.add(m.idx)
   }
   return out

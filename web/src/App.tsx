@@ -29,10 +29,13 @@ const creatorOrOwner = (page: JSX.Element) => (
 export function AnnotateRoute() {
   const { sessionName = '' } = useParams<{ sessionName: string }>()
   const view = useView()
-  // Same key as the pages use, so the config is fetched once.
-  const { data: cfg } = useQuery({ queryKey: ['session', sessionName], queryFn: () => api.getSession(sessionName) })
+  // Same key as the pages use, so the config is fetched once. If it cannot be loaded
+  // (404, 403, ...), the old page shows its own "Session not found" instead of a spinner;
+  // a failed background refetch keeps the config already loaded (and its page).
+  const { data: cfg, isError } = useQuery({ queryKey: ['session', sessionName], queryFn: () => api.getSession(sessionName) })
   const page =
-    view === 'v1' ? <Annotate /> : !cfg ? <AuthSpinner /> : usesFlowV2(cfg) ? <AnnotateV2 /> : <Annotate />
+    view === 'v1' || (isError && !cfg) ? <Annotate />
+      : !cfg ? <AuthSpinner /> : usesFlowV2(cfg) ? <AnnotateV2 /> : <Annotate />
   return (
     <RequireRole
       roles={['admin', 'annotator']}

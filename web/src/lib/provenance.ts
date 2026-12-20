@@ -1,4 +1,4 @@
-import type { RowProvenance } from '@/api/client'
+import type { AiStatusShown, RowProvenance } from '@/api/client'
 import type { AiInfo, Candidate, PanelName } from '@/types'
 
 /** Stored selections are pipe-joined ids; "NIL" and "" are single-valued sentinels. */
@@ -17,8 +17,21 @@ export interface ProvenanceInput {
   panels: PanelName[]
   /** What the screen showed as the pick when the mention opened ('' = nothing). */
   preselectedId: string
-  /** The AI note's state when the mention opened; left out when no note was shown. */
-  aiStatusShown?: AiInfo['status']
+  /** The AI note's state when the mention opened, or `ready_late` (see `aiStatusForSave`);
+   *  left out when no note was shown. */
+  aiStatusShown?: AiStatusShown
+}
+
+/**
+ * The `_ai_status` a save records: the AI answer's state when the mention opened, or
+ * `ready_late` when it was not ready then (none, pending or unavailable) but the answer
+ * was shown on screen before the save. Undefined when the mention had no AI note.
+ */
+export function aiStatusForSave(
+  atOpen: AiInfo['status'] | undefined, shownBeforeSave: boolean,
+): AiStatusShown | undefined {
+  if (atOpen && atOpen !== 'ready' && shownBeforeSave) return 'ready_late'
+  return atOpen
 }
 
 /**

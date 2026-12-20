@@ -5,7 +5,8 @@ import { AlertCircle, Ban, CheckCircle2, ChevronRight, Loader2, X } from 'lucide
 import * as api from '@/api/client'
 import { CountdownTimer } from '@/components/CountdownTimer'
 import { preselect } from '@/lib/preselect'
-import { buildProvenance, parseIds } from '@/lib/provenance'
+import { hasSavedValue } from '@/lib/nextMention'
+import { aiStatusForSave, buildProvenance, parseIds } from '@/lib/provenance'
 import type { AiInfo, PanelName, RowData, SessionConfig } from '@/types'
 import { AiNote } from './AiNote'
 import { CandidateList } from './CandidateList'
@@ -47,7 +48,9 @@ export function MentionScreen({
 }: MentionScreenProps) {
   const qc = useQueryClient()
   const kb = cfg.kbs[0]
-  const liveAi = !!cfg.near_tie_llm && cfg.study_condition !== 'C1'
+  // As the server's _asks_live_model: never in C1, and only through the OpenAI-compatible
+  // provider (any other provider is never asked, so ask-ai is not called at all).
+  const liveAi = !!cfg.near_tie_llm && cfg.study_condition !== 'C1' && cfg.llm_provider === 'openai'
 
   // ── data ───────────────────────────────────────────────────────────────
   const rowQ = useQuery({
@@ -68,6 +71,8 @@ export function MentionScreen({
     ),
     enabled: !!row,
     staleTime: Infinity,
+    // Kept for the tab's life: the document check names the picks from these lists.
+    gcTime: Infinity,
     refetchOnWindowFocus: false,
     retry: false,
   })
@@ -85,12 +90,22 @@ export function MentionScreen({
     [doc, me, idx],
   )
   const outlined = useMemo(() => same.map(m => m.span).filter(Boolean), [same])
-  const visit = doc ? doc.mentions.filter(m => m.filled_from === null || m.idx === idx) : []
+  // "Mention k of n" counts the mentions this person visits (spec 5.4): not the filled ones,
+  // and, with fills on, not an open repeat whose head is unsaved (the head's save fills it),
+  // so n does not shrink when the head is saved.
+  const fillsOn = cfg.same_word_fill !== 'off'
+  const visit = doc ? doc.mentions.filter(m => {
+    if (m.idx === idx) return true
+    if (m.filled_from !== null) return false
+    if (!fillsOn || m.head === m.idx || hasSavedValue(m)) return true
+    const head = doc.mentions.find(h => h.idx === m.head)
+    return !!head && hasSavedValue(head)
+  }) : []
   const filledCount = doc ? doc.mentions.filter(m => m.filled_from !== null && m.idx !== idx).length : 0
   const headPos = doc && me && me.filled_from !== null
     ? doc.mentions.findIndex(m => m.idx === me.filled_from) + 1 : 0
   // The line promises a fill, so only a head with repeats shows it, and only when fills are on.
-  const showSameWord = cfg.same_word_fill !== 'off' && !!me && me.head === idx && same.length > 0
+  const showSameWord = fillsOn && !!me && me.head === idx && same.length > 0
   const savedPicks = useMemo(() => {
     const out: string[] = []
     for (const m of doc?.mentions ?? []) {
@@ -134,7 +149,8 @@ export function MentionScreen({
   const [warning, setWarning] = useState('')
   const [busy, setBusy] = useState(false)
   // What the screen showed when it opened (pre-selection made): the pre-selected id
-  // and the AI status. Saved as preselected_id / ai_status_shown.
+  // and the AI status. Saved as preselected_id / ai_status_shown (ready_late when the
+  // answer arrived after opening and was shown before the save).
   const [opened, setOpened] = useState<{ preselectedId: string; status?: AiInfo['status'] } | null>(null)
   const initRef = useRef(false)
   const rowStartRef = useRef(performance.now())
@@ -197,6 +213,9 @@ export function MentionScreen({
     return () => clearTimeout(t)
   }, [liveAi, doc?.doc_id, row, askRound])
   const late = !!opened && opened.status !== 'ready' && ai?.status === 'ready'
+  // Spec 5.10: an answer ready at open had its final pick pre-selected, and the note says so.
+  const aiPreselected = !!opened && opened.status === 'ready' && ai?.status === 'ready'
+    && !!opened.preselectedId && opened.preselectedId === ai.final_pick
 
   // ── actions ────────────────────────────────────────────────────────────
   const touch = () => { setUserInteracted(true); setTimerActive(false); setWarning('') }
@@ -220,7 +239,7 @@ export function MentionScreen({
     manualEntry: manualEntryRef.current,
     panels: [...panelsRef.current],
     preselectedId: opened?.preselectedId ?? '',
-    aiStatusShown: opened?.status,
+    aiStatusShown: aiStatusForSave(opened?.status, aiShownRef.current),
   })
 
   const save = async (interacted: boolean) => {
@@ -334,7 +353,7 @@ export function MentionScreen({
               onDismiss={() => { setTimerActive(false); setUserInteracted(true) }}
             />
             <AiNote ai={ai} suggestion={sug} selectedId={selectedId} candidateName={candidateName}
-                    onUse={replaceWith} late={late} />
+                    onUse={replaceWith} late={late} preselected={aiPreselected} />
 
             <div className="flex items-center gap-3 max-sm:flex-wrap">
               {selectedIds.length > 0 ? (
@@ -390,6 +409,7 @@ export function MentionScreen({
                 onSelect={select}
                 onPanelOpen={markPanel}
                 aiPickId={ai?.status === 'ready' ? ai.pick : null}
+                aiFinalPick={ai?.status === 'ready' ? ai.final_pick : null}
                 links={links}
               />
             )}

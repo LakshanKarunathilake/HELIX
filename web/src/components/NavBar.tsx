@@ -18,8 +18,10 @@ export function NavBar() {
   const signedOut = loading || (auth && !user)
   // Signed in, the account block makes the bar too wide for a phone, so below `sm` it
   // is tighter and the links show icons only (their aria-labels keep them named).
+  // Signed out, the links keep their labels but are tighter below `sm`, so with the
+  // view switch (an icon below `sm`) the bar fits a 375 px phone.
   const sidePadding = user ? 'px-3 sm:px-6' : 'px-4 sm:px-6'
-  const itemPadding = user ? 'px-2 py-2 sm:px-3 sm:py-1.5' : 'px-3 py-1.5'
+  const itemPadding = user ? 'px-2 py-2 sm:px-3 sm:py-1.5' : 'px-2 sm:px-3 py-1.5'
   const itemText = user ? 'hidden sm:inline' : 'max-[359px]:hidden'
 
   return (

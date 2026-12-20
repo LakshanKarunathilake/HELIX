@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
@@ -19,6 +19,7 @@ import * as api from '@/api/client'
 import { AnnotateRoute } from '@/App'
 import { ViewProvider } from '@/lib/view'
 import { ViewSwitchLink } from '@/components/v2/ViewSwitchLink'
+import { NavBar } from '@/components/NavBar'
 
 const eligible = { kbs: [{}], doc_id_col: 'doc' }
 
@@ -52,6 +53,12 @@ describe('AnnotateRoute', () => {
     wrap(<ViewProvider view="v2">{routes}</ViewProvider>, { path: '/annotate/s' })
     expect(await screen.findByText('new annotate')).toBeInTheDocument()
   })
+  it('renders the old page (with its own "Session not found") when the config fails to load', async () => {
+    vi.mocked(api.getSession).mockRejectedValue(new Error('Not found'))
+    wrap(<ViewProvider view="v2">{routes}</ViewProvider>, { path: '/annotate/nope' })
+    expect(await screen.findByText('old annotate')).toBeInTheDocument()
+    expect(screen.queryByText('loading')).toBeNull()
+  })
   it('renders the old page in v2 for an ineligible session', async () => {
     vi.mocked(api.getSession).mockResolvedValue({ ...eligible, review_mode: true } as never)
     wrap(<ViewProvider view="v2">{routes}</ViewProvider>, { path: '/annotate/s' })
@@ -82,5 +89,21 @@ describe('ViewSwitchLink', () => {
     vi.mocked(api.getSessions).mockResolvedValue({ sessions: ['s'], owned: ['s'] })
     wrap(<ViewProvider view="v1"><ViewSwitchLink sessionName="s" /></ViewProvider>, { basename: '/v1', path: '/v1/annotate/s' })
     expect(await screen.findByText('New view')).toBeInTheDocument()
+  })
+})
+
+describe('NavBar on a phone (375 px), sign-in off', () => {
+  it('shows the view switch as an icon below sm, its label from sm up, and tighter links', async () => {
+    wrap(<ViewProvider view="v2"><NavBar /></ViewProvider>, { path: '/annotate/s' })
+    const button = await screen.findByRole('button', { name: 'Old view' })
+    expect(button).toHaveAttribute('title', 'Old view')
+    expect(button.querySelector('svg')).not.toBeNull()
+    const label = within(button).getByText('Old view')
+    expect(label).toHaveClass('hidden', 'sm:inline')
+    for (const name of ['Sessions', 'Configure']) {
+      const link = screen.getByRole('link', { name })
+      expect(link).toHaveClass('px-2', 'sm:px-3')
+      expect(within(link).getByText(name)).not.toHaveClass('hidden')   // labels stay from 360 px
+    }
   })
 })

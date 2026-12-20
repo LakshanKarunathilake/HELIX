@@ -218,9 +218,15 @@ export type RowProvenance = {
   panels?: PanelName[]      // feedback sessions only; frozen on first save
   llm_id?: string           // the LLM pick shown on the row (C4); frozen on first save
   llm_confidence?: number
-  preselected_id?: string   // the id the screen preselected from the suggestion
-  ai_status_shown?: AiInfo['status']   // the AI note's state when the person decided
+  // The id the screen pre-selected ('' = none). The new view always sends it, the old
+  // view never does; without it the server records no suggestion and no AI pick.
+  preselected_id?: string
+  ai_status_shown?: AiStatusShown
 }
+
+/** `_ai_status`: the AI answer's state when the mention opened, or `ready_late`: not
+ *  ready then, but shown on screen before the save (lib/provenance.ts aiStatusForSave). */
+export type AiStatusShown = AiInfo['status'] | 'ready_late'
 
 export const saveRow = (
   name: string,
@@ -255,7 +261,7 @@ export const postCheckEvent = (name: string, body: { idx: number; event: CheckEv
 
 // ── per-decision feedback (Annotation Guide Sec. 8) ───────────────────────────
 
-/** `ai` adds C4's 10th hint ("The AI suggestion and its explanation"). */
+/** `ai` adds the 10th hint ("The AI suggestion and its explanation"). */
 export const getFeedbackOptions = (ai: boolean) =>
   req<FeedbackOptions>(`/feedback/options${ai ? '?ai=true' : ''}`)
 

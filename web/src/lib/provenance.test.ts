@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { buildProvenance, parseIds } from '@/lib/provenance'
+import { aiStatusForSave, buildProvenance, parseIds } from '@/lib/provenance'
 import type { Candidate } from '@/types'
 
 const cand = (id: string): Candidate => ({
@@ -40,5 +40,20 @@ describe('buildProvenance', () => {
       selection: 'Z', interacted: true, dense: [cand('A')], elapsedMs: 0,
       manualEntry: false, panels: [], preselectedId: 'A',
     }).selected_rank).toBeNull()
+  })
+})
+
+describe('aiStatusForSave', () => {
+  it('is ready_late when the answer was not ready at open but shown before the save', () => {
+    expect(aiStatusForSave('pending', true)).toBe('ready_late')
+    expect(aiStatusForSave('none', true)).toBe('ready_late')
+    expect(aiStatusForSave('unavailable', true)).toBe('ready_late')
+  })
+  it('keeps the status at open in every other case', () => {
+    expect(aiStatusForSave('ready', true)).toBe('ready')
+    expect(aiStatusForSave('pending', false)).toBe('pending')
+    expect(aiStatusForSave('none', false)).toBe('none')
+    expect(aiStatusForSave('unavailable', false)).toBe('unavailable')
+    expect(aiStatusForSave(undefined, true)).toBeUndefined()
   })
 })

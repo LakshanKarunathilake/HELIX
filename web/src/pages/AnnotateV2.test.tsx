@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react'
 import { MemoryRouter, Routes, Route } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { AiInfo, Candidate, CheckRecord, Suggestion } from '@/types'
@@ -75,7 +75,7 @@ const cfg = (over: Record<string, unknown> = {}) => ({
   info_columns: [], kbs: [{ name: KB, enable_dense: true, enable_lexical: false }],
   doc_id_col: 'doc', span_col: 'span', auto_select_secs: 30, enable_auto_select: true,
   study_condition: 'C2', collect_feedback: false, same_word_fill: 'skip', document_check: true,
-  near_tie_llm: false, enable_graph: false, ...over,
+  near_tie_llm: false, enable_graph: false, llm_provider: 'openai', ...over,
 })
 
 function setup(cfgOver: Record<string, unknown> = {}) {
@@ -178,7 +178,31 @@ describe('AnnotateV2', () => {
     expect(current).toHaveLength(1)
     expect(current[0].textContent).toBe('metformin')
     expect(container.querySelectorAll('mark[data-same]')).toHaveLength(2)
-    expect(screen.getByText('Mention 1 of 4')).toBeInTheDocument()
+    expect(screen.getByText('Mention 1 of 2')).toBeInTheDocument()   // the two repeats get the head's pick
+  })
+
+  it('Mention k of n leaves out repeats of an unsaved head, so n stays when the head is saved', async () => {
+    fx.suggestion[0] = sug('C1')
+    setup()
+    renderPage()
+    expect(await screen.findByText('Mention 1 of 2')).toBeInTheDocument()
+    await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+    fireEvent.click(saveButton())
+    await waitFor(() => expect(screen.getByTestId('mention-label')).toHaveTextContent('glucose'))
+    expect(screen.getByText('Mention 2 of 2')).toBeInTheDocument()
+  })
+
+  it('with fills off, Mention k of n counts every mention', async () => {
+    setup({ same_word_fill: 'off' })
+    renderPage()
+    expect(await screen.findByText('Mention 1 of 4')).toBeInTheDocument()
+  })
+
+  it('a repeat saved by a person still counts while its head is unsaved', async () => {
+    fx.saved = { 2: 'C7' }
+    setup()
+    renderPage()
+    expect(await screen.findByText('Mention 1 of 3')).toBeInTheDocument()
   })
 
   it('pre-selects the prepared suggestion', async () => {
@@ -206,6 +230,11 @@ describe('AnnotateV2', () => {
     await waitFor(() => expect(card('C3')).not.toBeNull())
     for (const id of ['C1', 'C2', 'C3']) expect(card(id)).toHaveAttribute('data-selected', 'false')
     expect(screen.queryByText(/Auto-selected top candidate/)).toBeNull()
+    // a v2 save always says what was pre-selected ('' = nothing), unlike the old view
+    fireEvent.click(within(card('C3') as HTMLElement).getByText('C3'))
+    fireEvent.click(saveButton())
+    await waitFor(() => expect(api.saveRow).toHaveBeenCalled())
+    expect(vi.mocked(api.saveRow).mock.calls[0][4]).toEqual(expect.objectContaining({ preselected_id: '' }))
   })
 
   it('moves to the next unvisited mention', async () => {
@@ -277,7 +306,7 @@ describe('AnnotateV2', () => {
     expect(card('C1')).toHaveAttribute('data-selected', 'false')
   })
 
-  it('records the AI status shown when the screen opened, not when saved', async () => {
+  it('records ready_late when the answer arrived after the screen opened and was shown before the save', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     fx.suggestion[0] = sug('C1', { near_tie: true })
     fx.ai = aiInfo('pending')
@@ -287,6 +316,32 @@ describe('AnnotateV2', () => {
     fx.ai = aiInfo('ready', 'C2', 'C2')
     await act(async () => { await vi.advanceTimersByTimeAsync(3100) })
     await screen.findByText('Use this')
+    fireEvent.click(saveButton())
+    await waitFor(() => expect(api.saveRow).toHaveBeenCalled())
+    expect(vi.mocked(api.saveRow).mock.calls[0][4]).toMatchObject({
+      ai_status_shown: 'ready_late', preselected_id: 'C1',
+    })
+  })
+
+  it('records ready when the answer was ready when the screen opened', async () => {
+    fx.suggestion[0] = sug('C1', { near_tie: true })
+    fx.ai = aiInfo('ready', 'C2', 'C2')
+    setup({ near_tie_llm: true })
+    renderPage()
+    await waitFor(() => expect(card('C2')).toHaveAttribute('data-selected', 'true'))
+    fireEvent.click(saveButton())
+    await waitFor(() => expect(api.saveRow).toHaveBeenCalled())
+    expect(vi.mocked(api.saveRow).mock.calls[0][4]).toMatchObject({
+      ai_status_shown: 'ready', preselected_id: 'C2',
+    })
+  })
+
+  it('records the status at open when the answer was never shown', async () => {
+    fx.suggestion[0] = sug('C1', { near_tie: true })
+    fx.ai = aiInfo('pending')
+    setup({ near_tie_llm: true })
+    renderPage()
+    await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
     fireEvent.click(saveButton())
     await waitFor(() => expect(api.saveRow).toHaveBeenCalled())
     expect(vi.mocked(api.saveRow).mock.calls[0][4]).toMatchObject({
@@ -343,6 +398,49 @@ describe('AnnotateV2', () => {
     expect(api.askAi).toHaveBeenCalledTimes(1)
   })
 
+  it('never asks the model through a provider the server does not ask (not openai)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fx.suggestion[0] = sug('C1', { near_tie: true })
+    fx.ai = aiInfo('none')
+    setup({ near_tie_llm: true, llm_provider: 'anthropic' })
+    renderPage()
+    await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+    await act(async () => { await vi.advanceTimersByTimeAsync(25_000) })
+    expect(api.askAi).not.toHaveBeenCalled()
+  })
+
+  it('an AI pick missing from the search results gets a card of its own', async () => {
+    fx.suggestion[0] = sug('C1', { near_tie: true })
+    fx.ai = aiInfo('ready', 'C9', 'C9', 'The context names another concept.')
+    setup({ near_tie_llm: true })
+    renderPage()
+    await waitFor(() => expect(card('C9')).toHaveAttribute('data-selected', 'true'))
+    expect(screen.getByText('AI pick (not in the search results)')).toBeInTheDocument()
+    expect(card('C1')).toHaveAttribute('data-selected', 'false')
+  })
+
+  it('the AI note says its pick was pre-selected when the answer was ready at open', async () => {
+    fx.suggestion[0] = sug('C1', { near_tie: true })
+    fx.ai = aiInfo('ready', 'C2', 'C2', 'The context names the salt.')
+    setup({ near_tie_llm: true })
+    renderPage()
+    await waitFor(() => expect(card('C2')).toHaveAttribute('data-selected', 'true'))
+    expect(screen.getByText('Pre-selected.')).toBeInTheDocument()
+  })
+
+  it('a late AI answer does not say Pre-selected', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fx.suggestion[0] = sug('C1', { near_tie: true })
+    fx.ai = aiInfo('pending')
+    setup({ near_tie_llm: true })
+    renderPage()
+    await waitFor(() => expect(card('C1')).toHaveAttribute('data-selected', 'true'))
+    fx.ai = aiInfo('ready', 'C2', 'C2')
+    await act(async () => { await vi.advanceTimersByTimeAsync(3100) })
+    await screen.findByText('Use this')
+    expect(screen.queryByText('Pre-selected.')).toBeNull()
+  })
+
   it('never asks the model when near_tie_llm is off', async () => {
     fx.suggestion[0] = sug('C1')
     setup()
@@ -387,7 +485,7 @@ describe('AnnotateV2', () => {
     await waitFor(() => expect(screen.getByTestId('mention-label')).toHaveTextContent('glucose'))
     expect(screen.queryByTestId('document-check')).toBeNull()
     expect(screen.getByText('Document')).toHaveTextContent('Document D2')
-    expect(screen.getByText('Mention 1 of 2')).toBeInTheDocument()
+    expect(screen.getByText('Mention 1 of 1')).toBeInTheDocument()   // its repeat gets its pick
   })
 
   it('Finish document in the check goes on to the next document', async () => {

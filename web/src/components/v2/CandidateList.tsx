@@ -11,12 +11,24 @@ function suggestedOnly(s: Suggestion | null, listed: Set<string>): Candidate[] {
   }]
 }
 
+/** The AI's final pick when neither the search nor the prepared suggestion has it (it comes
+ *  from round 2's first ten, which can differ from the live search): a card of its own. */
+function aiOnly(id: string | null | undefined, listed: Set<string>): Candidate[] {
+  if (!id || id === 'NIL' || listed.has(id)) return []
+  return [{
+    id, label: id, score: null, matched_alias: '', aliases: [],
+    semantic_groups: '', semantic_types: '', definition: '',
+  }]
+}
+
 /**
  * The mention's candidates as on the old screen, each wrapped with its selected
  * state (`data-selected`), a "Suggested" tag on the prepared suggestion and, in
  * C3, the "links to" line under it.
  */
-export function CandidateList({ dense, lexical, suggestion, selectedIds, onSelect, onPanelOpen, aiPickId, links }: {
+export function CandidateList({
+  dense, lexical, suggestion, selectedIds, onSelect, onPanelOpen, aiPickId, aiFinalPick, links,
+}: {
   dense: Candidate[]
   lexical: Candidate[]
   suggestion: Suggestion | null
@@ -24,10 +36,14 @@ export function CandidateList({ dense, lexical, suggestion, selectedIds, onSelec
   onSelect: (id: string) => void
   onPanelOpen: (panel: PanelName) => void
   aiPickId: string | null
+  /** The AI answer's final pick (when ready); shown as its own card if not listed. */
+  aiFinalPick?: string | null
   /** Names of the document's picks a candidate links to; null = no lines (not C3, or no graph). */
   links: ((id: string) => string[]) | null
 }) {
-  const extra = suggestedOnly(suggestion, new Set([...dense, ...lexical].map(c => c.id)))
+  const listed = new Set([...dense, ...lexical].map(c => c.id))
+  const extra = suggestedOnly(suggestion, listed)
+  const aiExtra = aiOnly(aiFinalPick, new Set([...listed, ...extra.map(c => c.id), suggestion?.id ?? '']))
   const showBoth = dense.length > 0 && lexical.length > 0
 
   const group = (list: Candidate[], title: string, titleClass: string) => (
@@ -64,11 +80,12 @@ export function CandidateList({ dense, lexical, suggestion, selectedIds, onSelec
     </div>
   )
 
-  if (!dense.length && !lexical.length && !extra.length) {
+  if (!dense.length && !lexical.length && !extra.length && !aiExtra.length) {
     return <p className="text-sm text-gray-500">No candidates found.</p>
   }
   return (
     <div className="space-y-5">
+      {aiExtra.length > 0 && group(aiExtra, 'AI pick (not in the search results)', 'text-violet-700')}
       {extra.length > 0 && group(extra, 'Suggested (not in the search results)', 'text-emerald-700')}
       {dense.length > 0 && group(dense, showBoth ? 'Dense search (FAISS)' : '', 'text-brand-600')}
       {lexical.length > 0 && group(lexical, showBoth ? 'Lexical search (BM25 + n-gram)' : '', 'text-violet-600')}

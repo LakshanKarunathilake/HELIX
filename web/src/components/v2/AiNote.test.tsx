@@ -50,4 +50,12 @@ describe('AiNote', () => {
     fireEvent.click(screen.getByText('Use this'))
     expect(onUse).toHaveBeenCalledWith('B')
   })
+  it('says the pick was pre-selected when told so', () => {
+    const { rerender } = render(<AiNote {...base} ai={mk('ready')} selectedId="B" preselected />)
+    expect(screen.getByText('Pre-selected.')).toBeTruthy()
+    rerender(<AiNote {...base} ai={mk('ready', 'NIL', 'A')} preselected />)
+    expect(screen.getByText("The ranker's pick is pre-selected.")).toBeTruthy()
+    rerender(<AiNote {...base} ai={mk('ready')} selectedId="B" />)
+    expect(screen.queryByText('Pre-selected.')).toBeNull()
+  })
 })
