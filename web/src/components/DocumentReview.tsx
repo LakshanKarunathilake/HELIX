@@ -103,7 +103,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
     const cache: Record<number, KBCands> = { ...cands }
     await Promise.all(mentions.map(async m => {
       if (cache[m.idx]) return
-      const r = await api.getCandidates(sessionName, m.label, kb.name, kb.enable_dense ?? true, kb.enable_lexical ?? false, null)
+      const r = await api.getCandidates(sessionName, m.label, kb.name, kb.enable_dense ?? true, kb.enable_lexical ?? false, null, m.idx)
       cache[m.idx] = { dense: r.dense, lexical: r.lexical, error: r.error }
     }))
     setCands(cache)
@@ -139,7 +139,7 @@ export function DocumentReview({ sessionName, rowIdx, kb, onClose, onChanged }: 
     const m = mentions.find(x => x.idx === idx)
     if (!m) return
     setLoadingCands(true)
-    api.getCandidates(sessionName, m.label, kb.name, kb.enable_dense ?? true, kb.enable_lexical ?? false, null)
+    api.getCandidates(sessionName, m.label, kb.name, kb.enable_dense ?? true, kb.enable_lexical ?? false, null, m.idx)
       .then(r => setCands(prev => ({ ...prev, [idx]: { dense: r.dense, lexical: r.lexical, error: r.error } })))
       .finally(() => setLoadingCands(false))
   }, [activeIdx, cands, mentions, sessionName, kb])

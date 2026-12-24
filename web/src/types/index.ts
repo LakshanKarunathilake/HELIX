@@ -12,6 +12,8 @@ export interface KBConfig {
   headers_set?: boolean   // UI-only: server holds stored headers (write-only)
   enable_dense: boolean
   enable_lexical: boolean
+  search_in_type?: boolean
+  expand_abbreviations?: boolean
 }
 
 export interface GraphConnection {
@@ -348,6 +350,8 @@ export const DEFAULT_KB: KBConfig = {
   headers: '{}',
   enable_dense: true,
   enable_lexical: false,
+  search_in_type: true,
+  expand_abbreviations: true,
 }
 
 // ── auth ──────────────────────────────────────────────────────────────────────

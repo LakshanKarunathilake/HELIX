@@ -145,7 +145,7 @@ ALLOWED_FIELDS = (
 KB_FIELDS = (
     "name", "endpoint_url", "method", "top_k", "request_template",
     "response_path", "id_field", "label_field", "score_field", "headers",
-    "enable_dense", "enable_lexical",
+    "enable_dense", "enable_lexical", "search_in_type", "expand_abbreviations",
 )
 
 # The Neo4j connection and its schema mapping (the whole of ``GraphConnection``).

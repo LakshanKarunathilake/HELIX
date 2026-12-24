@@ -22,13 +22,15 @@ Environment variable overrides:
     KB_PORT         port
     KB_AUTH_TOKEN   if set, every route except /health needs 'Authorization: Bearer <token>'
     KB_THREADS      waitress worker threads (default 8)
+    KB_NPROBE       index lists searched per query. 0 (default) = all, an exact search; fewer is
+                    faster but can miss the nearest names. No effect on a flat index.
     KB_CACHE_MAX    cached query results per search strand (default 5000, 0 disables)
 
 ─────────────────────────────────────────────────────────────────────────────
 HTTP API
 
   POST /query
-      Body:    {"label": "<mention>", "top_k": <int>}
+      Body:    {"label": "<mention>", "top_k": <int>, "type": "<optional entity type>"}
       Returns: {"results": [{"id": "...", "label": "...", "score": 0.97,
                              "aliases": [...], "rank": 1}, ...]}
 
@@ -66,7 +68,7 @@ except ImportError:
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "kb"))
 
-from search_sapbert_index import SAPBERTIndexSearcher  # noqa: E402
+from search_sapbert_index import DEFAULT_NPROBE, SAPBERTIndexSearcher  # noqa: E402
 from lexical_search import LexicalSearcher             # noqa: E402
 from auth import install_bearer_auth                   # noqa: E402
 
@@ -89,9 +91,10 @@ lexical:  LexicalSearcher | None = None
 # bulk auto-annotation re-asks for it every time — so we memoise results in a
 # bounded LRU. The index is immutable for a server run, so cached entries never
 # go stale (restart, or POST /cache/clear, to invalidate). One cache per strand,
-# keyed by (label, top_k). Size-bounded by KB_CACHE_MAX entries (0 disables).
+# keyed by (label, top_k, type filter). Size-bounded by KB_CACHE_MAX entries (0 disables).
 _CACHE_MAX = int(os.environ.get("KB_CACHE_MAX", "5000"))
 MAX_LABEL_CHARS = 256
+MAX_TYPE_CHARS = 100
 MAX_BODY_BYTES = 64 * 1024     # far above any query body
 _dense_cache: "OrderedDict[tuple, list]" = OrderedDict()
 _lex_cache: "OrderedDict[tuple, list]" = OrderedDict()
@@ -99,11 +102,12 @@ _cache_lock = threading.Lock()
 _cache_stats = {"dense_hit": 0, "dense_miss": 0, "lex_hit": 0, "lex_miss": 0}
 
 
-def _cached_search(cache: "OrderedDict", strand: str, search_fn, label: str, top_k: int) -> list:
-    """Serialized results for (label, top_k), memoised with a bounded LRU."""
+def _cached_search(cache: "OrderedDict", strand: str, search_fn, label: str, top_k: int,
+                   *extra) -> list:
+    """Serialized results for (label, top_k, *extra), memoised with a bounded LRU."""
     if _CACHE_MAX <= 0:
-        return [_result_to_eltool(r) for r in search_fn(label, top_k)]
-    key = (label, top_k)
+        return [_result_to_eltool(r) for r in search_fn(label, top_k, *extra)]
+    key = (label, top_k, *extra)
     with _cache_lock:
         hit = cache.get(key)
         if hit is not None:
@@ -111,7 +115,7 @@ def _cached_search(cache: "OrderedDict", strand: str, search_fn, label: str, top
             _cache_stats[strand + "_hit"] += 1
             return hit
         _cache_stats[strand + "_miss"] += 1
-    results = [_result_to_eltool(r) for r in search_fn(label, top_k)]
+    results = [_result_to_eltool(r) for r in search_fn(label, top_k, *extra)]
     with _cache_lock:
         cache[key] = results
         while len(cache) > _CACHE_MAX:
@@ -152,7 +156,14 @@ def _resolve_config(args: argparse.Namespace) -> dict:
                     or int(os.environ.get("KB_PORT", 0))
                     or cfg.get("server", {}).get("port", 8765))
 
+    nprobe       = int(os.environ.get("KB_NPROBE")
+                       or cfg.get("search", {}).get("nprobe")
+                       or DEFAULT_NPROBE)
+    if nprobe < 0:
+        sys.exit("ERROR: KB_NPROBE / search.nprobe must be 0 (all lists) or more.")
+
     return dict(
+        nprobe=nprobe,
         index_path=index_path,
         adapter_path=adapter_path or None,
         adapter_name=adapter_name or None,
@@ -184,8 +195,18 @@ def _result_to_eltool(result: dict) -> dict:
 
 # ── routes ───────────────────────────────────────────────────────────────────
 
-def _dense_fn(label, k):
-    return searcher.search(label, k=k, return_scores=True)
+def _dense_fn(label, k, type_key=None):
+    return searcher.search(label, k=k, return_scores=True, entity_type=type_key)
+
+
+def _dense_response(label, top_k):
+    """Dense results; ``type_filter`` tells the caller which filter was applied, if any."""
+    body = request.get_json(force=True, silent=True) or {}
+    given = str(body.get("type") or "")[:MAX_TYPE_CHARS]
+    type_key = searcher.type_key(given) if given else None
+    results = _cached_search(_dense_cache, "dense", _dense_fn, label, top_k,
+                             *([type_key] if type_key else []))
+    return jsonify({"results": results, "type_filter": type_key})
 
 
 def _lex_fn(label, k):
@@ -221,7 +242,7 @@ def query():
         return error
 
     try:
-        return jsonify({"results": _cached_search(_dense_cache, "dense", _dense_fn, label, top_k)})
+        return _dense_response(label, top_k)
     except Exception as exc:  # noqa: BLE001
         logger.exception("Search failed")
         return jsonify({"error": str(exc)}), 500
@@ -235,7 +256,7 @@ def query_dense():
         return error
 
     try:
-        return jsonify({"results": _cached_search(_dense_cache, "dense", _dense_fn, label, top_k)})
+        return _dense_response(label, top_k)
     except Exception as exc:  # noqa: BLE001
         logger.exception("Dense search failed")
         return jsonify({"error": str(exc)}), 500
@@ -332,6 +353,7 @@ def main() -> None:
         adapter_name=cfg["adapter_name"],
     )
 
+    searcher.nprobe = cfg.get("nprobe", DEFAULT_NPROBE)
     logger.info(f"Loading index: {cfg['index_path']}")
     index_cfg = searcher.load_index(cfg["index_path"])
     searcher.warm_up()  # load the model before the port opens

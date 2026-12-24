@@ -320,6 +320,7 @@ export const getCandidates = (
   enable_dense: boolean,
   enable_lexical: boolean,
   context?: string | null,
+  row_idx?: number,
 ) =>
   req<{ dense_candidates: Candidate[]; lexical_candidates: Candidate[]; llm: LLMRerank | null
          error?: string | null; retrieval_errors?: { dense?: string | null } }>(
@@ -328,7 +329,7 @@ export const getCandidates = (
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        label, kb_name, enable_dense, enable_lexical,
+        label, kb_name, enable_dense, enable_lexical, row_idx,
         // long documents are trimmed (the re-ranker reads only the start anyway)
         context: context == null ? context : clip(context, MAX_CONTEXT_CHARS),
       }),
