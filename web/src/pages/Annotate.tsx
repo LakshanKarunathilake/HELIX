@@ -252,6 +252,7 @@ export function Annotate() {
         kb.enable_dense ?? true,
         kb.enable_lexical ?? false,
         rowData.context_text ?? null,
+        rowData.idx,
       )
         .then(result => {
           if (!current) return

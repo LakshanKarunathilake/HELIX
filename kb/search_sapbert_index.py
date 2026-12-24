@@ -30,9 +30,15 @@ from typing import List, Dict, Optional
 import logging
 import os
 
+from type_filter import TypeFilter
+
 # Set up logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+# Index lists searched per query; 0 = all of them, an exact search. (FAISS's own default is
+# one list, which misses many of the nearest names.)
+DEFAULT_NPROBE = 0
 
 
 class SAPBERTIndexSearcher:
@@ -75,6 +81,9 @@ class SAPBERTIndexSearcher:
         self.model = None
         self.index = None
         self.metadata = {}
+        self.type_filter: Optional[TypeFilter] = None  # built by load_index()
+        self.nprobe = DEFAULT_NPROBE   # lists searched per query (IVF indexes only)
+        self.nlist = 0                 # lists in the index; 0 = not an IVF index
         self.embedding_dim = 768
         self.index_config: Dict = {}
 
@@ -222,6 +231,12 @@ class SAPBERTIndexSearcher:
             with open(f"{index_path}_config.json", 'r') as f:
                 self.index_config = json.load(f)
 
+            try:
+                self.nlist = faiss.extract_index_ivf(self.index).nlist
+            except RuntimeError:       # a flat index: every search is exact
+                self.nlist = 0
+            self.type_filter = TypeFilter(self._iter_metadata())
+
             self.embedding_dim = self.index_config.get('embedding_dim', 768)
 
             # ✅ FIX 3: dimension safety
@@ -284,21 +299,39 @@ class SAPBERTIndexSearcher:
             logger.error(f"Error generating embedding for text: {text[:50]}... Error: {e}")
             raise
 
-    def _neighbours(self, query_embedding: np.ndarray, k: int):
+    @property
+    def lists_searched(self) -> int:
+        return min(self.nprobe or self.nlist, self.nlist)
+
+    def type_key(self, entity_type: Optional[str]) -> Optional[str]:
+        """The filter a mention type stands for, or None when there is none."""
+        return self.type_filter.canonical(entity_type) if self.type_filter else None
+
+    def _search_params(self, type_key: Optional[str]):
+        """How this query runs: lists searched (IVF indexes) and rows allowed."""
+        selector = self.type_filter.selector(type_key) if type_key else None
+        if self.nlist:
+            return faiss.SearchParametersIVF(sel=selector, nprobe=self.lists_searched)
+        return faiss.SearchParameters(sel=selector) if selector else None
+
+    def _neighbours(self, query_embedding: np.ndarray, k: int, type_key: Optional[str] = None):
         """
         FAISS (scores, indices) for a query. An index flagged ``distinct_entities``
         holds several rows per concept, so the request widens until it covers
-        k concepts or the whole index.
+        k concepts or everything the query may return. A search inside a type always
+        does: k means k concepts there, whatever the index is flagged.
         """
-        if not self.index_config.get('distinct_entities'):
-            return self.index.search(query_embedding, k)
+        params = self._search_params(type_key)
+        if not (type_key or self.index_config.get('distinct_entities')):
+            return self.index.search(query_embedding, k, params=params)
 
         total = max(self.index.ntotal, 1)  # FAISS rejects a request for 0 rows
         n = min(4 * k, total)
         while True:
-            scores, indices = self.index.search(query_embedding, n)
+            scores, indices = self.index.search(query_embedding, n, params=params)
             found = {self.metadata[i]['entity_id'] for i in indices[0] if i != -1}
-            if len(found) >= k or n == total:
+            # a -1 means the lists searched hold no further allowed row
+            if len(found) >= k or n == total or (indices[0] == -1).any():
                 return scores, indices
             n = min(4 * n, total)
 
@@ -309,9 +342,11 @@ class SAPBERTIndexSearcher:
     def search(self,
                query_text: str,
                k: int = 10,
-               return_scores: bool = True) -> List[Dict]:
+               return_scores: bool = True,
+               entity_type: Optional[str] = None) -> List[Dict]:
         """
-        Search for similar entities
+        Search for similar entities; with a known ``entity_type``, only among
+        the concepts that fit it (see type_filter.py)
         """
         if self.index is None:
             raise ValueError("Index not loaded! Use load_index() first.")
@@ -326,7 +361,8 @@ class SAPBERTIndexSearcher:
         query_embedding = query_embedding.reshape(1, -1).astype(np.float32)
         faiss.normalize_L2(query_embedding)
 
-        scores, indices = self._neighbours(query_embedding, k)
+        type_key = self.type_key(entity_type)
+        scores, indices = self._neighbours(query_embedding, k, type_key)
 
         results = []
         seen_entities = set()
@@ -380,6 +416,9 @@ class SAPBERTIndexSearcher:
         return {
             "num_entities": len(self.metadata),
             "embedding_dim": self.embedding_dim,
+            "lists": self.nlist,
+            "lists_searched": self.lists_searched,
+            "type_filter": bool(self.type_filter and self.type_filter.available),
             "index_type": self.index_config.get('index_type', 'Unknown'),
             "model_name": self.index_config.get('model_name', 'Unknown'),
             "is_trained": getattr(self.index, 'is_trained', True),

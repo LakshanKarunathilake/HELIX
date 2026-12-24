@@ -190,12 +190,14 @@ class KBClient:
     def _headers(self) -> dict:
         return json.loads(self.cfg.headers or "{}")
 
-    def query(self, label: str) -> list[Candidate]:
+    def query(self, label: str, entity_type: str = "") -> list[Candidate]:
         rendered = _render_template(self.cfg.request_template, label, self.cfg.top_k)
         try:
             payload = json.loads(rendered)
         except json.JSONDecodeError as e:
             raise ValueError(f"request_template did not render to valid JSON: {e}") from e
+        if entity_type and isinstance(payload, dict):
+            payload["type"] = entity_type
 
         url = check_outbound_url(self.cfg.endpoint_url, strict=self.policy.strict)
         if self.cfg.method == "POST":

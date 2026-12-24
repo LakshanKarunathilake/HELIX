@@ -30,11 +30,17 @@ Search with the server's default strategy (dense).
 Request:
 
 ```json
-{"label": "<mention text>", "top_k": 10}
+{"label": "<mention text>", "top_k": 10, "type": "T047"}
 ```
 
 `label` is required and non-empty. `top_k` is 1 to 100 (default 10). Otherwise the server
 returns `400 {"error": "..."}`.
+
+`type` is optional, and HELIX sends it only when the KB's "Search inside the entity type" setting
+is on. `kb/server.py` accepts a UMLS type id (`T047`) or name, a semantic group (`DISO`), or
+`Disease` / `Chemical`, and searches only the concepts that fit. It answers with
+`"type_filter": "<filter used>"`, or `null` if the type is unknown or the index stores no types
+(then nothing is filtered). A server that does not know the field can ignore it.
 
 Response `200`:
 
