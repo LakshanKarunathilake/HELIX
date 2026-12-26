@@ -84,3 +84,6 @@ paper/
 
 # macOS Finder metadata
 .DS_Store
+
+# Licensed inputs of the evaluation (UMLS, indexes, corpora), see eval/README-article.md
+/data/

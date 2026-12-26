@@ -1,5 +1,7 @@
 # HELIX evaluation
 
+The programs behind the journal article are described in [README-article.md](README-article.md).
+
 Scores the automatic retrieval pipeline against an **already-annotated gold
 dataset** — no human study needed. Gold is multi-valued: a mention may have
 several correct CUIs joined with `|`, and a prediction counts correct

@@ -13,8 +13,9 @@ import csv, sys
 from collections import defaultdict
 from pathlib import Path
 
-META = Path(sys.argv[1] if len(sys.argv) > 1 else
-            "/Users/lakshankarunathilake/Documents/UMLS dataset/2025AA 2/META")
+if len(sys.argv) < 2:
+    sys.exit("usage: python eval/build_medmentions_dict.py <UMLS META folder>")
+META = Path(sys.argv[1])
 OUT = Path(__file__).resolve().parent / "out" / "medmentions-st21pv.dict.csv"
 OUT.parent.mkdir(parents=True, exist_ok=True)
 

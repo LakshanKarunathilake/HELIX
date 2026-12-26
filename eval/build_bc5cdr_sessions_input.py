@@ -19,8 +19,9 @@ from __future__ import annotations
 import csv, re, sys
 from pathlib import Path
 
-DATASET = Path(sys.argv[1] if len(sys.argv) > 1 else
-               "/Users/lakshankarunathilake/PycharmProjects/sapbert/evaluation/datasets/bc5cdr-chemical")
+if len(sys.argv) < 2:
+    sys.exit("usage: python eval/build_bc5cdr_sessions_input.py <bc5cdr-chemical folder>")
+DATASET = Path(sys.argv[1])
 OUT_DIR = Path(__file__).resolve().parent / "out"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 

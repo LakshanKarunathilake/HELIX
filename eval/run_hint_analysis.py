@@ -46,12 +46,13 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from eval import paths  # noqa: E402
 from eval.abbrev import expand_mention, find_abbreviations  # noqa: E402
 from eval.run_type_scoped_baseline import (DATASETS, OUT, build_scope, gold_ids,  # noqa: E402
                                            id_parts, index_tag, load_cache, load_rows)
 
 MM_CTX = Path("eval/out/medmentions_ctx")
-BC5CDR_PUBTATOR = Path.home() / "Downloads/CDR_Data/CDR.Corpus.v010516"
+BC5CDR_PUBTATOR = paths.CDR_PUBTATOR
 HIER = {"PAR", "CHD", "RB", "RN"}
 
 
