@@ -17,8 +17,9 @@ from __future__ import annotations
 import csv, re, sys
 from pathlib import Path
 
-SRC = Path(sys.argv[1] if len(sys.argv) > 1 else
-           "/Users/lakshankarunathilake/Downloads/corpus_pubtator (1).txt")
+if len(sys.argv) < 2:
+    sys.exit("usage: python eval/build_medmentions_session.py <corpus_pubtator.txt>")
+SRC = Path(sys.argv[1])
 OUT = Path(__file__).resolve().parent / "out"
 CTX = OUT / "medmentions_ctx"
 OUT.mkdir(parents=True, exist_ok=True)
