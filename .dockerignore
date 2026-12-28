@@ -14,6 +14,7 @@ graph/out
 neo4j.yaml
 graph/graph_config.yaml
 kb/config.yaml
+kb/config.local.yaml
 **/.env
 **/.env.local
 **/.env.*.local
