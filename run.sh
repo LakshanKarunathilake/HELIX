@@ -30,6 +30,11 @@ elif [ -x "$ROOT/.venv/bin/python" ]; then PY="$ROOT/.venv/bin/python"
 elif [ -x "$ROOT/venv/bin/python"  ]; then PY="$ROOT/venv/bin/python"
 else PY="$(command -v python3 || command -v python)"; fi
 
+# A git-ignored kb/config.local.yaml, if present, replaces kb/config.yaml.
+if [ -z "${KB_CONFIG:-}" ] && [ -f "$ROOT/kb/config.local.yaml" ]; then
+  export KB_CONFIG="$ROOT/kb/config.local.yaml"
+fi
+
 API_PORT="${API_PORT:-8000}"
 KB_PORT="${KB_PORT:-8765}"
 

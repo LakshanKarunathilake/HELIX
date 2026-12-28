@@ -80,7 +80,7 @@ def test_container_config_is_neutral():
 
 
 @pytest.mark.parametrize("pattern", [
-    "kb/config.yaml", "**/.env", "deploy/hosted/demo-index", "deploy/hosted/mesh"])
+    "kb/config.yaml", "kb/config.local.yaml", "**/.env", "deploy/hosted/demo-index", "deploy/hosted/mesh"])
 def test_local_files_stay_out_of_the_build_context(pattern):
     assert pattern in lines(".dockerignore")
 
@@ -197,7 +197,7 @@ def test_kit_compose_text_makes_the_adapter_depend_on_the_folder_being_set():
 
 def test_kit_does_not_mount_a_local_search_server_config():
     """The image's neutral config (adapter null) is what the kit runs with; the repository's
-    kb/config.yaml names the owner's own adapter folder and would bring adapter mode back."""
+    kb/config.yaml is for local runs, not for the kit."""
     for service in yaml.safe_load((KIT / "docker-compose.yml").read_text(encoding="utf-8"))["services"].values():
         assert not [v for v in service.get("volumes", []) if "config.yaml" in str(v)]
 

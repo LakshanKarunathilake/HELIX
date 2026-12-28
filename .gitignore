@@ -20,6 +20,9 @@ sessions/
 # Runtime logs from run.sh
 logs/
 
+# Your own search server settings
+kb/config.local.yaml
+
 # Local graph-build config (machine-specific dataset paths) + generated CSVs
 graph/graph_config.yaml
 graph/out/
