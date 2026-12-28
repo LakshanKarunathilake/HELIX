@@ -14,7 +14,7 @@ the programs rebuild them under `eval/out/`, which git ignores.
 | `SemGroups.txt` | UMLS Semantic Network | `UMLS_SEMGROUPS` (`data/umls/SemGroups.txt`) |
 | BC5CDR in PubTator form | the authors of BC5CDR | `BC5CDR_PUBTATOR` (`data/CDR_Data/CDR.Corpus.v010516`) |
 | MedMentions ST21pv in PubTator form, with its split lists | the authors of MedMentions | arguments of the programs below |
-| Adapter of the encoder | the corresponding author, on request | argument of the index builder |
+| Adapter of the encoder | [biomedbert-lora-umls2025aa-synonyms](https://huggingface.co/lakshankarunathilake/biomedbert-lora-umls2025aa-synonyms) on Hugging Face, with its training settings | `--adapter_path` of the index builder |
 | The two name indexes | built here, next section | `SAPBERT_INDEXES` (`data/indexes`) |
 
 `HELIX_DATA_ROOT` moves `data/` and `eval/out/` of the newer programs (`eval/debate`, `link_counts`, `mesh_ids`, `revision`,
@@ -27,12 +27,13 @@ these programs read MeSH from the UMLS files.
 faiss and torch crash in one process on macOS, so encoding and searching are separate steps.
 
 ```bash
-# 1. Names, then the two indexes (about 1.5 hours for UMLS on an Apple M4 Max)
+# 1. The adapter, the names, then the two indexes (about 1.5 hours for UMLS on an Apple M4 Max)
+hf download lakshankarunathilake/biomedbert-lora-umls2025aa-synonyms --local-dir data/adapter
 python eval/build_umls_full_dict.py "$UMLS_META" --out eval/out/umls_full.dict.csv
 python -m eval.index.mesh_names "$UMLS_META/MRCONSO.RRF" eval/out/full_mesh_eng.csv
 for x in "umls_full.dict umls_full_2025aa" "full_mesh_eng full_mesh_eng_adapter"; do set -- $x
   python eval/index/create_sapbert_index.py --csv_path eval/out/$1.csv --index_name $2 --output_dir data/indexes/$2 \
-    --model_name microsoft/BiomedNLP-PubMedBERT-base-uncased-abstract-fulltext --adapter_path <adapter> \
+    --model_name microsoft/BiomedNLP-PubMedBERT-base-uncased-abstract-fulltext --adapter_path data/adapter \
     --index_type IVF --max_length 25 --batch_size 64
 done
 
@@ -100,7 +101,7 @@ that are not part of the release. `PROTOCOL.sha256` logs their checksums; the la
 
 - The scripts that queued and supervised jobs on the authors' model server. The runners do the work; any server with an
   OpenAI-compatible API can be used.
-- The adapter's weights, the model answers and the result files. Answers and lists for MedMentions quote UMLS names.
+- The model answers and the result files. Answers and lists for MedMentions quote UMLS names.
 
 ## Tests
 
