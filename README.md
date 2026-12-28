@@ -281,7 +281,7 @@ If you use HELIX, please cite the paper:
 
 ## License
 
-TODO: choose a license (e.g. MIT / Apache-2.0) and add a `LICENSE` file.
+The code is released under the [MIT License](LICENSE).
 
 > **Note on data:** UMLS and other biomedical resources require their own licenses from the
 > National Library of Medicine. No licensed datasets are included in this repository.

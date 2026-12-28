@@ -1,0 +1,11 @@
+d110aef457b82cf980c276eb32c2e7b0d918e7c7e0705ee28dcf014c94baa06c  PROTOCOL.md  2026-12-16
+b584010c0f7aad39d27e0fd4f05cb78aaed55605ed374d33b09d90da3e16c81a  PROTOCOL.md  2026-12-16 16:10, clarifications logged
+6cc5f490f0852c9821f4e091829cc784a76250d3b970fce135230ed46fa0597c  PROTOCOL.md  2026-12-16 16:25, selection details logged
+f3ddf5bb5895ef4fb32fbec6f90d71ac08e0651cb85f5b07c3a1542bb7c6480d  PROTOCOL.md  2026-12-18 00:35, choice on dev logged, before any test answer was read
+62368ad303b3aa2a2ff769b900cfeeab496269b1c5077831c18e88b85df9ff0b  PROTOCOL.md  2026-12-18 00:34, time in the last log entry corrected from 00:35 to 00:32, nothing else; before any test answer was scored
+cdcc7d7902659759817fc74935a13831efd919ad57f06015fb090dcbe4ec8335  PROTOCOL-2.md  2026-12-18 01:27, before any ranker was trained
+0c80874f1bb4e70bfc7ffb50bc15d3a7c1cc6c149f6c84f4d85ba863a7cad3a9  PROTOCOL-2.md  2026-12-18 01:52, margin and grid fixed, before any sentence-ranker score
+7be4304cff15b52316c262914bbdb48273f86989c7c25381caad8f7b2406a903  PROTOCOL-2.md  2026-12-18 02:04, name bug logged, before any sentence-ranker score
+b00ceb3306faed0a72abe528e1c8fcd9e4bebd22b7cc0383f0842e2442be1951  PROTOCOL-2.md  2026-12-18 11:35, first choice logged, before any answer on the ranker's lists
+a575ed823dd48501191eb39986488e0ad3668573169951db8fedba905e087644  PROTOCOL-2.md  2026-12-18 13:27, final choice on dev logged, before any round-2 test score
+2b532d81dbfbf9cc26099cfce9b77aa8cf81b968ef1c1c11693c29c398510873  PROTOCOL-2.md  2026-12-18 13:27, time of the last entry corrected from 13:32 to 13:27, nothing else; before any round-2 test score
