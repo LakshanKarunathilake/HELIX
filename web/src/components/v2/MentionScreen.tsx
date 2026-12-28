@@ -68,7 +68,7 @@ export function MentionScreen({
     queryKey: ['v2-candidates', sessionName, idx],
     queryFn: () => api.getCandidates(
       sessionName, row!.label, kb.name, kb.enable_dense ?? true, kb.enable_lexical ?? false,
-      row!.context_text ?? null,
+      row!.context_text ?? null, idx,
     ),
     enabled: !!row,
     staleTime: Infinity,

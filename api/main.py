@@ -54,6 +54,7 @@ from eltool.graph_pool import GraphClientPool, resolve_graph_client
 from eltool.hosting import UnsafeURLError
 from eltool.secrets import fill_graph_secret, fill_kb_secret, mask_session, merge_secrets
 from eltool import kb_client
+from eltool.abbrev import expand_mention, find_abbreviations
 from eltool.kb_client import KBClient, entity_url, fetch_entity
 from eltool.llm_reranker import LLMRerankError, LLMReranker
 from eltool.outbound import ADMIN, OutboundPolicy, policy_for
@@ -85,7 +86,7 @@ _WRITE_LOCK = threading.Lock()
 # A hosted server publishes no API documentation.
 _NO_DOCS = ({"docs_url": None, "redoc_url": None, "openapi_url": None}
             if hosted_mode() else {})
-app = FastAPI(title="ELTool API", version="2.1.0", **_NO_DOCS)
+app = FastAPI(title="ELTool API", version="2.2.0", **_NO_DOCS)
 # Registered before CORS so CORS is the outer layer: a 401 or 403 from a gate still
 # carries CORS headers, and preflight requests never reach the gates. The last one
 # registered runs first, so a caller without a login gets 401 before the origin check.
@@ -1597,6 +1598,31 @@ def _derived_url(base: str, suffix: str) -> str:
     return base.rstrip("/") + suffix
 
 
+@functools.lru_cache(maxsize=256)
+def _abbreviations(text: str) -> dict[str, str]:
+    return find_abbreviations(text)
+
+
+def _search_args(cfg: SessionConfig, kb_cfg: KBConfig, label: str, row) -> tuple[str, dict[str, str]]:
+    """What to search for a mention: ``(query text, extra KBClient.query arguments)``.
+
+    ``row`` is the mention's input row. Its document gives the long form of an
+    abbreviation and its type column the type, when the KB's settings ask for them.
+    """
+    query, extra = label, {}
+    if kb_cfg.search_in_type and cfg.entity_type_col:
+        entity_type = str(row.get(cfg.entity_type_col, "") or "").strip()
+        if entity_type:
+            extra["entity_type"] = entity_type
+    if kb_cfg.expand_abbreviations and cfg.context_folder and cfg.doc_id_col:
+        doc_id = str(row.get(cfg.doc_id_col, "") or "").strip()
+        text = _read_context(Path(cfg.context_folder), doc_id) if doc_id else None
+        long_form = expand_mention(label, _abbreviations(text)) if text else None
+        if long_form and len(long_form) <= MAX_LABEL_CHARS:
+            query = long_form
+    return query, extra
+
+
 _entity_url = entity_url
 
 
@@ -1727,11 +1753,12 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
                 continue
 
             dense_cands, lexical_cands = [], []
+            query, extra = _search_args(cfg, kb_cfg, label, row)
             if kb_cfg.enable_dense:
                 try:
                     d_cfg = KBConfig(**{**kb_cfg.model_dump(),
                                         "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/dense")})
-                    dense_cands = KBClient(d_cfg, **pkw).query(label)
+                    dense_cands = KBClient(d_cfg, **pkw).query(query, **extra)
                 except limits.LimitExceeded as e:
                     raise HTTPException(429, str(e))      # no per-row error channel
                 except Exception as e:
@@ -1740,7 +1767,7 @@ def auto_annotate_session(name: str, skip_annotated: bool = True,
                 try:
                     l_cfg = KBConfig(**{**kb_cfg.model_dump(),
                                         "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/lexical")})
-                    lexical_cands = KBClient(l_cfg, **pkw).query(label)
+                    lexical_cands = KBClient(l_cfg, **pkw).query(query)
                 except limits.LimitExceeded as e:
                     raise HTTPException(429, str(e))
                 except Exception as e:
@@ -1843,6 +1870,8 @@ class CandidateRequest(BaseModel):
     enable_dense: bool = True
     enable_lexical: bool = True
     context: str | None = Field(default=None, max_length=MAX_CONTEXT_CHARS)
+    # The mention's row, so its type and document can be used in the search.
+    row_idx: int | None = None
 
 
 @app.post("/api/sessions/{name}/candidates")
@@ -1856,6 +1885,12 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
     kb_cfg = next((k for k in cfg.kbs if k.name == req.kb_name), None)
     if not kb_cfg:
         raise HTTPException(404, f"KB '{req.kb_name}' not found")
+    query, extra = req.label, {}
+    if req.row_idx is not None and (kb_cfg.search_in_type or kb_cfg.expand_abbreviations):
+        df, _ = load_input(Path(cfg.input_path), cfg.delimiter)
+        if not 0 <= req.row_idx < len(df):
+            raise HTTPException(404, "Row index out of range")
+        query, extra = _search_args(cfg, kb_cfg, req.label, df.iloc[req.row_idx])
     dense_cands, lexical_cands = [], []
     # Swallowed retrieval failures, so callers (AI runners) can tell "KB down"
     # from "nothing retrieved". None = disabled or succeeded.
@@ -1869,7 +1904,7 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
         try:
             dense_cfg = KBConfig(**{**kb_cfg.model_dump(), "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/dense")})
             with metrics.timer("retrieval.dense", name, kb=req.kb_name):
-                dense_cands = KBClient(dense_cfg, **pkw).query(req.label)
+                dense_cands = KBClient(dense_cfg, **pkw).query(query, **extra)
         except UnsafeURLError as e:
             logger.warning("Dense search blocked for KB '%s': %s", req.kb_name, e)
             kb_error = f"KB '{req.kb_name}' blocked: {e}"
@@ -1883,7 +1918,7 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
         try:
             lex_cfg = KBConfig(**{**kb_cfg.model_dump(), "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/lexical")})
             with metrics.timer("retrieval.lexical", name, kb=req.kb_name):
-                lexical_cands = KBClient(lex_cfg, **pkw).query(req.label)
+                lexical_cands = KBClient(lex_cfg, **pkw).query(query)
         except UnsafeURLError as e:
             logger.warning("Lexical search blocked for KB '%s': %s", req.kb_name, e)
             kb_error = f"KB '{req.kb_name}' blocked: {e}"
@@ -1925,6 +1960,8 @@ def get_candidates(name: str, req: CandidateRequest, user=Depends(session_access
         "dense_candidates":   _serialize_candidates(dense_cands),
         "lexical_candidates": _serialize_candidates(lexical_cands),
         "llm": llm,
+        # the long form that was searched instead of the mention, if any
+        "searched_as": query if query != req.label else None,
         "retrieval_errors": retrieval_errors,
         "error": kb_error,
     }
@@ -2068,7 +2105,8 @@ class GraphOptimizeRequest(BaseModel):
     kb_name: str
 
 
-def _retrieve_fused(kb_cfg: KBConfig, label: str, policy: OutboundPolicy = ADMIN):
+def _retrieve_fused(kb_cfg: KBConfig, label: str, policy: OutboundPolicy = ADMIN,
+                    entity_type: str = ""):
     """Dense + lexical candidates for a label, fused (mirrors get_candidates).
 
     A self-service call limit is raised (``LimitExceeded``), not swallowed:
@@ -2078,7 +2116,7 @@ def _retrieve_fused(kb_cfg: KBConfig, label: str, policy: OutboundPolicy = ADMIN
     if kb_cfg.enable_dense:
         try:
             dcfg = KBConfig(**{**kb_cfg.model_dump(), "endpoint_url": _derived_url(kb_cfg.endpoint_url, "/dense")})
-            dense = KBClient(dcfg, **pkw).query(label)
+            dense = KBClient(dcfg, **pkw).query(label, **({"entity_type": entity_type} if entity_type else {}))
         except limits.LimitExceeded:
             raise
         except Exception as e:
@@ -2166,7 +2204,8 @@ def _graph_optimize(name: str, req: GraphOptimizeRequest, user):
         labels[int(i)] = label          # saved rows too: same-text mentions must not anchor each other
         if int(i) in saved:
             continue
-        fused = _retrieve_fused(kb_cfg, label, **pkw)
+        query, extra = _search_args(cfg, kb_cfg, label, df.iloc[i])
+        fused = _retrieve_fused(kb_cfg, query, **pkw, **extra)
         mention_candidates.append((int(i), [(c.id, c.score) for c in fused[:top_n]]))
 
     # Study sessions get the lists back, to store beside what Auto-match picks from them.
@@ -2256,7 +2295,8 @@ def _graph_optimize_all(name: str, skip_annotated: bool, user):
             label = str(df.at[i, cfg.label_column] or "").strip()
             if not label:
                 continue
-            fused = _retrieve_fused(kb_cfg, label, **pkw)
+            query, extra = _search_args(cfg, kb_cfg, label, df.loc[i])
+            fused = _retrieve_fused(kb_cfg, query, **pkw, **extra)
             mention_candidates.append((int(i), [(c.id, c.score) for c in fused[:top_n]]))
 
         if not mention_candidates:

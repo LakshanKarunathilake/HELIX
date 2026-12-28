@@ -27,6 +27,11 @@ adapter:
   # Leave as null when using adapter.path.
   name: null
 
+search:
+  # Index lists searched per query (IVF indexes). 0 = all lists: an exact search. A smaller
+  # number is faster but can miss the nearest names (32 is close to exact).
+  nprobe: 0
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Lexical search (BM25 + character n-gram) — used automatically for short
 # queries and always available at POST /query/lexical

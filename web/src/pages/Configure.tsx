@@ -1359,6 +1359,16 @@ function KBForm({
               />
               <span className="text-sm text-gray-700">Lexical (BM25 + n-gram)</span>
             </label>
+            <label className="flex items-center gap-2 cursor-pointer select-none">
+              <input type="checkbox" className="w-4 h-4 rounded accent-brand-500" checked={kb.search_in_type ?? false}
+                     onChange={e => onChange({ search_in_type: e.target.checked })} />
+              <span className="text-sm text-gray-700">Search inside the entity type</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer select-none">
+              <input type="checkbox" className="w-4 h-4 rounded accent-brand-500" checked={kb.expand_abbreviations ?? false}
+                     onChange={e => onChange({ expand_abbreviations: e.target.checked })} />
+              <span className="text-sm text-gray-700">Expand abbreviations</span>
+            </label>
           </div>
 
           {/* test */}

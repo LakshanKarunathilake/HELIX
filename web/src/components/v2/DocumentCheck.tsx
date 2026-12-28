@@ -245,7 +245,7 @@ export function DocumentCheck({ sessionName, cfg, idx, onFinish }: {
     queryKey: ['v2-candidates', sessionName, opened?.idx],
     queryFn: () => api.getCandidates(
       sessionName, row!.label, kb.name, kb.enable_dense ?? true, kb.enable_lexical ?? false,
-      row!.context_text ?? null,
+      row!.context_text ?? null, row!.idx,
     ),
     enabled: !!row,
     staleTime: Infinity,

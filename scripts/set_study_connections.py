@@ -7,7 +7,8 @@ them afterwards without rebuilding (a rebuild would lose the annotations): the s
 server's address and headers on every session of a prefix, and the Neo4j connection
 on the sessions that have the graph on (condition C3). ``--collect-feedback`` makes every
 session of the prefix ask for the main reason and the confidence after each decision, and
-record which panels were opened. Nothing else in a session.json changes. It needs nothing from HELIX, so it can run in the api container:
+record which panels were opened. ``--type-col`` and ``--expand-abbreviations`` turn on the
+search inside the mention's type and by an abbreviation's long form. Nothing else in a session.json changes. It needs nothing from HELIX, so it can run in the api container:
 
     ./hc exec -T api python - --prefix study3 --kb-url http://kb-study:8765/query \
         --kb-headers '{"Authorization": "Bearer ..."}' \
@@ -26,7 +27,8 @@ from pathlib import Path
 
 def apply(sessions_dir: Path, prefix: str, *, kb_url: str | None = None,
           kb_headers: str | None = None, graph: dict | None = None,
-          collect_feedback: bool = False) -> list[str]:
+          collect_feedback: bool = False, type_col: str | None = None,
+          expand_abbreviations: bool = False) -> list[str]:
     """Update every ``<prefix>-*`` session; returns the names changed."""
     changed = []
     for path in sorted(Path(sessions_dir).glob(f"{prefix}-*/session.json")):
@@ -37,6 +39,12 @@ def apply(sessions_dir: Path, prefix: str, *, kb_url: str | None = None,
                 kb["endpoint_url"] = kb_url
             if kb_headers is not None:
                 kb["headers"] = kb_headers
+            if type_col:
+                kb["search_in_type"] = True
+            if expand_abbreviations:
+                kb["expand_abbreviations"] = True
+        if type_col:
+            cfg["entity_type_col"] = type_col
         if graph is not None and cfg.get("enable_graph"):
             cfg["graph"] = graph
         if collect_feedback:
@@ -60,6 +68,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--graph-database")
     ap.add_argument("--collect-feedback", action="store_true",
                     help="ask for reason and confidence after each decision")
+    ap.add_argument("--type-col", help="input column with the mention's type; searches inside it")
+    ap.add_argument("--expand-abbreviations", action="store_true",
+                    help="search with the long form the document defines")
     args = ap.parse_args(argv)
     if args.kb_headers is not None:
         try:
@@ -76,7 +87,8 @@ def main(argv: list[str] | None = None) -> None:
                  "database": args.graph_database, "node_label": "Concept", "id_prop": "cui",
                  "rel_type": "RELATES_TO", "rel_prop": "rel", "name_prop": "name"}
     names = apply(Path(args.sessions_dir), args.prefix, kb_url=args.kb_url,
-                  kb_headers=args.kb_headers, graph=graph, collect_feedback=args.collect_feedback)
+                  kb_headers=args.kb_headers, graph=graph, collect_feedback=args.collect_feedback,
+                  type_col=args.type_col, expand_abbreviations=args.expand_abbreviations)
     print(f"updated {len(names)} session(s)" + (": " + ", ".join(names) if names else ""))
 
 

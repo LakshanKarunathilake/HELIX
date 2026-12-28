@@ -29,6 +29,11 @@ class KBConfig(BaseModel):
     headers: str = Field(default="{}", description="Optional JSON object of HTTP headers.")
     enable_dense: bool = True
     enable_lexical: bool = False
+    # Both are off for a session saved before they existed, so its candidates do not change.
+    search_in_type: bool = Field(
+        default=False, description="Send the mention's entity type, so the server searches only fitting concepts.")
+    expand_abbreviations: bool = Field(
+        default=False, description="Search with the long form the document defines for an abbreviation.")
 
     @field_validator("name")
     @classmethod

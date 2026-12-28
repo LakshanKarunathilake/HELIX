@@ -71,3 +71,11 @@ def test_the_questions_after_each_decision_can_be_switched_on(sessions):
     assert _cfg(sessions, "other-1-c3")["collect_feedback"] is True
     main(["--sessions-dir", str(sessions), "--prefix", "other", "--kb-url", "http://new"])
     assert _cfg(sessions, "other-1-c3")["collect_feedback"] is True      # left alone
+
+
+def test_better_search_is_switched_on_only_when_asked(sessions):
+    main(["--sessions-dir", str(sessions), "--prefix", "s3", "--type-col", "entity_type", "--expand-abbreviations"])
+    cfg = _cfg(sessions, "s3-1-c1")
+    assert cfg["entity_type_col"] == "entity_type"
+    assert cfg["kbs"][0]["search_in_type"] and cfg["kbs"][0]["expand_abbreviations"]
+    assert "search_in_type" not in _cfg(sessions, "other-1-c3")["kbs"][0]

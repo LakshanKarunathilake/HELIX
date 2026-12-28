@@ -364,6 +364,16 @@ export function SelfServiceForm(p: SelfServiceFormProps) {
                        onChange={e => p.onKb({ enable_lexical: e.target.checked })} />
                 Lexical (BM25 + n-gram)
               </label>
+              <label className="flex items-center gap-2 cursor-pointer text-sm text-gray-700">
+                <input type="checkbox" checked={kb.search_in_type ?? false}
+                       onChange={e => p.onKb({ search_in_type: e.target.checked })} />
+                Search inside the entity type
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer text-sm text-gray-700">
+                <input type="checkbox" checked={kb.expand_abbreviations ?? false}
+                       onChange={e => p.onKb({ expand_abbreviations: e.target.checked })} />
+                Expand abbreviations
+              </label>
             </div>
           </div>
         </details>
